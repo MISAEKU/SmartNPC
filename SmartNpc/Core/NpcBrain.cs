@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using Dalamud.Game.Text;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -231,8 +232,16 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         log.Debug("[SmartNpc] {0}：{1}", Name, line);
 
         // 呈现走游戏自己的聊天栏：最稳，不构造 AtkUnit、不和原生 UI 打架。
+        //
+        // ⚠️ v0.18.69.26（用户要求）：台词改走**「默语」频道**（XivChatType.Echo）。
+        //   - 以前用 chat.Print(string)，落的是 Dalamud 默认频道（系统消息族），
+        //     会混在系统提示里、也会被玩家的"系统消息"过滤一并吞掉。
+        //   - 默语是游戏自带的「只说给自己看」频道（/echo 同款），不会发给服务器，
+        //     正好适合"她的台词"这种纯本地输出。
+        //   - ⚠️ 本版 Dalamud（API 15）的 Print(string) 已经没有 chatType 参数了
+        //     （第三个参数是 messageTag 的颜色），要指定频道只能走 XivChatEntry。
         if (ShowInChat)
-            chat?.Print($"「{Name}」{line}");
+            SpeakToEcho(line);
 
         // v0.18.49 头顶气泡：走她自己 Character 上的 YellBalloon（游戏原生 NPC 喊话气泡），
         // 和肢体动作/配音同一拍出，观感上"她正在说这句"。
@@ -266,6 +275,39 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
                 // 表情走的是 BaseOverride（基底动画，会循环），摇头那条约 1 秒摇一次，
                 // 给 2.2 秒正好摇满两遍（用户点名："摇头不要重复两遍"）。
                 animator.Play(gesture, NpcGesture.DurationFor(gesture));
+        }
+    }
+
+    /// <summary>
+    /// 把一句台词写进聊天栏的**「默语」**频道（v0.18.69.26，用户要求）。
+    ///
+    /// <para>⚠️ 本版 Dalamud（API 15）的 <c>IChatGui.Print(string)</c> 只有
+    /// (message, messageTag, tagColor) 三个参数 —— <b>没有频道选择</b>，
+    /// 直接 Print 落的是 Dalamud 默认频道（混在系统消息里）。
+    /// 要指定频道只能构造一个 <see cref="XivChatEntry"/> 交给 <c>Print(XivChatEntry)</c>。</para>
+    ///
+    /// <para>默语（<see cref="XivChatType.Echo"/>）= 游戏里 <c>/echo</c> 的频道：
+    /// 只在本地显示、不发往服务器，正好适合"她的台词"这种纯本地输出。
+    /// ⚠️ 玩家的聊天框要在「消息过滤」里勾上「默语」才看得到 —— 这是频道本身的性质，
+    /// 不是插件没说话（<c>log.Debug</c> 与头顶气泡都不受影响）。</para>
+    /// </summary>
+    private void SpeakToEcho(string line)
+    {
+        if (chat is null || string.IsNullOrEmpty(line))
+            return;
+
+        try
+        {
+            chat.Print(new XivChatEntry
+            {
+                Type    = XivChatType.Echo,
+                Message = $"「{Name}」{line}",
+            });
+        }
+        catch (Exception ex)
+        {
+            // 聊天栏只是"呈现层"——它出问题绝不能把她整个行为循环一起带走。
+            log.Debug(ex, "[SmartNpc] 台词写入默语频道失败。");
         }
     }
 

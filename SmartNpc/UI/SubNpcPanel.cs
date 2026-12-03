@@ -270,6 +270,9 @@ public sealed unsafe class SubNpcPanel
         var inChat = s.ShowInChat;
         if (ImGui.Checkbox($"台词进聊天栏##winchat{_slot}", ref inChat))
         { s.ShowInChat = inChat; Touch(); }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("她的台词会以「默语」频道出现在聊天栏里（v0.18.69.26 起）。\n"
+                           + "⚠️ 聊天框要在「消息过滤」里勾上「默语」才看得到——这是频道本身的性质。");
 
         var weather = s.WeatherLines;
         if (ImGui.Checkbox($"天气台词##ww{_slot}", ref weather)) { s.WeatherLines = weather; Touch(); }
