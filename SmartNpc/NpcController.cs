@@ -282,6 +282,16 @@ public sealed unsafe class NpcController : IDisposable
     /// <summary>首次加载配置的那次变更不落盘（内容就是刚读出来的，存了也白存）。</summary>
     private bool _nameSyncPrimed;
 
+    // ── v0.18.69.27 名字重申（主 NPC）──
+    //
+    // 现场（go-dump 40 块 / 80 秒全覆盖）：名字写进去了，但缓冲的**首字节被清成 00**，
+    // 尾巴的 UTF-8 字节还在 —— 等于"有人把字符串设成了空"。于是读名字的地方
+    // （头顶名牌 / 目标信息栏 / Penumbra·Glamourer 的对象列表）全都拿到空串。
+    // 副 NPC 自 0.18.69.24 就有"点亮补写 + 每 0.5s 核对重写"，所以它们没事；
+    // 主 NPC 只在召唤/改名时写一次，一旦被清就永远空着 —— 这就是"主 NPC 独有"的原因。
+    private const float NameCheckSeconds = 0.5f;
+    private float _nameCheckTimer;
+
     /// <summary>读不到就是空列表——面板据此显示"Glamourer 没装/没找到设计"。</summary>
     public IReadOnlyList<(Guid Id, string Name)> GetDesigns()
         => _glamourer?.GetDesigns() ?? new List<(Guid, string)>();
@@ -434,6 +444,7 @@ public sealed unsafe class NpcController : IDisposable
         SaveConfig();
 
         _appearance.ApplyDesign(design);
+        _nameCheckTimer = 0f;   // 换装会重建外观、顺手冲掉名字 —— 下一帧立刻补写（v0.18.69.27）
         _log.Information("[SmartNpc] 已套用 Glamourer 设计「{0}」。", name);
         _chat?.Print($"[SmartNpc] 换上了「{name}」。");
         return true;
@@ -469,6 +480,7 @@ public sealed unsafe class NpcController : IDisposable
             return;
 
         _appearance.ApplyDesign(design);
+        _nameCheckTimer = 0f;   // 同上：召唤后套设计也会冲掉名字（v0.18.69.27）
     }
 
     /// <summary>把设置窗口里的配置推给各个运行模块（即时生效，不需重新召唤）。</summary>
@@ -1422,6 +1434,24 @@ public sealed unsafe class NpcController : IDisposable
             if (VoiceTuning.PresetId > 0)
                 NpcVoice.ApplyPreset((Character*)npcHandle.Address, VoiceTuning.PresetId);
 
+            // ── v0.18.69.27 名字重申（与副 NPC 0.18.69.24 同款）──
+            // 名字缓冲会被"某个人"把首字节清 0（见字段处的现场记录），只写一次必然失效。
+            // 这里每 0.5s 读回比一次，不一致就补写：读 8 字节 + 可能写 6 字节，开销可忽略。
+            // ⚠️ 只比名字、不碰别的字段：写错了也只是名字不对，绝不会影响她本人。
+            _nameCheckTimer -= _delta;
+            if (_nameCheckTimer <= 0f)
+            {
+                _nameCheckTimer = NameCheckSeconds;
+
+                var wantedName = Core.NpcNaming.EffectiveName(_config?.NpcName, _npc.GameAssignedName);
+                var foundName  = Core.NpcNaming.ReadName(npcHandle.Address);
+                if (!string.Equals(foundName, wantedName, StringComparison.Ordinal))
+                {
+                    Core.NpcNaming.TraceRewrite(npcHandle.Address, "周期补写", wantedName, foundName);
+                    Core.NpcNaming.WriteName(npcHandle.Address, wantedName);
+                }
+            }
+
             // v0.18.49 气泡生命周期由我们托管：到点 / 换人（换区重召唤）就收回。
             NpcBalloon.Tick((Character*)npcHandle.Address);
         }
@@ -1496,6 +1526,11 @@ public sealed unsafe class NpcController : IDisposable
 
             _spawnDraw = null;
             Diag?.Write(BuildDiagnostics(ok ? "点亮成功" : "点亮失败：" + message));
+
+            // ⚠️ v0.18.69.27：点亮过程会重建绘制/外观，名字缓冲就在这一刻被清成空
+            // （副 NPC 0.18.69.24 已踩过同一个坑）。这里把核对计时清零，
+            // 下一帧立刻补写一次，不用等 0.5s 那一拍。
+            _nameCheckTimer = 0f;
 
             // v0.18.37：点亮是"她真正出现在世界上"的那一刻 —— 强制留一行对照采样。
             NpcTargetable.Apply(

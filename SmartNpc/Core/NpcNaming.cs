@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Text;
 
 namespace SmartNpc.Core;
@@ -75,6 +76,73 @@ internal static unsafe class NpcNaming
         catch
         {
             // 名字写不进去绝不能影响她本人
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  v0.18.69.27 —— 名字被清的取证（append-only，只读现场 + 我们的补写动作）
+    //
+    //  现场实锤（go-dump.txt 40 块 / 80 秒）：`E7 BC 87 E5 A8 85`（缇娅）的
+    //  **尾巴一直在、首字节 E7 被清成 00** —— 写是写进去了，随后有人把第 0 字节
+    //  单独置 0（等价于"把字符串设成空"），于是 ReadName 返回空串，名牌 /
+    //  目标信息栏 / Penumbra·Glamourer 的对象列表一起失效。
+    //
+    //  这份 trace 只为一件事：数清"多久被清一次"。周期补写若能把名字稳住，
+    //  行数会很少；若每 0.5s 都在补，说明对手是逐帧清 —— 那就要换策略
+    //  （在游戏刷新之后写，而不是拼频率）。上限 200 行，绝不给 IO 添麻烦。
+    // ══════════════════════════════════════════════════════════════════
+
+    private const int TraceLimit = 200;
+
+    private static int _traceLines;
+    private static DateTime _lastTrace = DateTime.MinValue;
+    private static readonly string TracePath = BuildTracePath();
+
+    private static string BuildTracePath()
+    {
+        try
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "XIVLauncherCN", "pluginConfigs", "SmartNpc", "name-watch.txt");
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
+    /// 记一次"名字不一致 → 我们补写"。<paramref name="reason"/> 标明触发点，
+    /// 现场打印前 8 字节，便于一眼看出是"首字节被清"还是"整段被换掉"。
+    /// </summary>
+    public static void TraceRewrite(nint gameObject, string reason, string wanted, string found)
+    {
+        if (_traceLines >= TraceLimit || string.IsNullOrEmpty(TracePath))
+            return;
+
+        _traceLines++;
+
+        try
+        {
+            var p = (byte*)(gameObject + 0x30);
+            var hex = new StringBuilder(16);
+            for (var i = 0; i < 8; i++)
+                hex.Append(p[i].ToString("X2")).Append(' ');
+
+            var gap = _lastTrace == DateTime.MinValue
+                ? "-"
+                : (DateTime.Now - _lastTrace).TotalSeconds.ToString("F1") + "s";
+            _lastTrace = DateTime.Now;
+
+            var line = $"{DateTime.Now:HH:mm:ss.fff}  #{_traceLines}  {reason}"
+                     + $"  间隔={gap}  读出=\"{found}\"  想要=\"{wanted}\"  现场={hex.ToString().TrimEnd()}";
+
+            File.AppendAllText(TracePath, line + Environment.NewLine, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // 取证失败绝不影响补写本身
         }
     }
 }
