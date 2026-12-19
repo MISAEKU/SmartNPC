@@ -393,6 +393,19 @@ public sealed unsafe class NpcController : IDisposable
         if (_penumbra is null)
             return;
 
+        // Penumbra 没开/没就绪：不硬调（否则每秒一条异常日志），只记一次现场变化。
+        if (!_penumbra.IsPenumbraRunning)
+        {
+            var offSig = "off:" + _penumbra.LastError;
+            if (offSig != _penumbraLastSig)
+            {
+                _penumbraLastSig = offSig;
+                Core.PenumbraBridge.Trace($"索引={objectIndex} Penumbra 未就绪：{_penumbra.LastError}");
+            }
+
+            return;
+        }
+
         var (valid, assigned, curId, curName) = _penumbra.GetAssignment(objectIndex);
         if (valid && assigned && curId == wantId)
         {
