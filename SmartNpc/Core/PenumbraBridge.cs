@@ -125,11 +125,31 @@ public sealed class PenumbraBridge
         return _collectionCache;
     }
 
+    /// <summary>v0.18.69.29：按 GUID 找分组名（来自 10 秒缓存的分组列表；找不到就给 GUID 本身）。</summary>
+    public string Describe(Guid id)
+    {
+        if (id == Guid.Empty)
+            return "空";
+        try
+        {
+            foreach (var (cid, name) in GetCollections())
+            {
+                if (cid == id)
+                    return string.IsNullOrEmpty(name) ? id.ToString("N") : name;
+            }
+        }
+        catch
+        {
+            // 只用于日志/追踪文案
+        }
+        return id.ToString("N");
+    }
+
     /// <summary>
     /// 把一个 collection 挂到指定对象表索引上。
     /// allowCreateNew=true（首次指派要新建个体条目）、allowDelete=false（这里绝不删）。
     /// </summary>
-    public (bool Ok, string Message) AssignToObject(int objectIndex, Guid collectionId)
+    public (bool Ok, string Message) AssignToObject(int objectIndex, Guid collectionId, bool logInfo = true)
     {
         try
         {
@@ -142,14 +162,16 @@ public sealed class PenumbraBridge
                     : $"失败：{ec}";
             LastStatus = $"索引 {objectIndex}：{msg}";
             LastError  = ok ? string.Empty : msg;
-            _log.Information("[SmartNpc] Penumbra 挂分组到索引 {0} → {1}（ec={2}）", objectIndex, msg, ec);
+            if (logInfo)
+                _log.Information("[SmartNpc] Penumbra 挂分组到索引 {0} → {1}（ec={2}）", objectIndex, msg, ec);
             return (ok, msg);
         }
         catch (Exception ex)
         {
             var msg = $"Penumbra 调用失败：{ex.GetBaseException().Message}";
             LastError = msg;
-            _log.Warning(ex, "[SmartNpc] {0}", msg);
+            if (logInfo)
+                _log.Warning(ex, "[SmartNpc] {0}", msg);
             return (false, msg);
         }
     }

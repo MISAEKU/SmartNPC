@@ -1,7 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Text.Json;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
@@ -305,7 +307,17 @@ public sealed unsafe class NpcController : IDisposable
     private float _penumbraCheckTimer;
     private bool  _penumbraAssignedOnce;   // 本对象是否曾成功挂上过
     private bool  _penumbraWarned;         // 补挂失败是否已提示过（每秒重试不刷屏）
-    private string _penumbraLastSig = string.Empty;   // 追踪去重
+    private string _penumbraLastSig = string.Empty;   // 追踪去重（离线/未就绪）
+    private string _penumbraLastState = string.Empty; // 追踪去重（1s 回读状态）
+    private string _penumbraLastActionSig = string.Empty; // 追踪去重（补挂动作）
+    private bool   _penumbraWasBad;        // 上次回读是否不对（恢复后补一次 Redraw）
+
+    // v0.18.69.29：从 Penumbra 自己的「角色绑定」（active_collections.json 的 Individuals）
+    // 解析出用户指定给她的 collection —— 用户只在 Penumbra 界面里绑、SmartNpc 面板
+    // PenumbraCollectionId 为空时，靠这个知道"该挂哪个分组"。读盘每 10 秒最多一次。
+    private Guid     _roleCollection;
+    private string   _roleName = string.Empty;
+    private DateTime _roleReadTime = DateTime.MinValue;
 
     /// <summary>读不到就是空列表——面板据此显示"Glamourer 没装/没找到设计"。</summary>
     public IReadOnlyList<(Guid Id, string Name)> GetDesigns()
@@ -384,7 +396,73 @@ public sealed unsafe class NpcController : IDisposable
     }
 
     /// <summary>
-    /// v0.18.69.28：她的名字刚被补写 / 点亮完成 —— 让 Penumbra 对她重画一次，
+    /// v0.18.69.29：读 Penumbra 自己的「角色绑定」，得到用户指定给她的 collection。
+    ///
+    /// <para>来源：<c>%APPDATA%\XIVLauncherCN\pluginConfigs\Penumbra\active_collections.json</c>
+    /// 的 <c>Individuals</c> 数组里 <c>Type == "Player"</c> 且 <c>PlayerName == 她的名字</c>
+    /// 的条目（Penumbra 界面里"角色绑定"的存储形态，HomeWorld=65535 = 任意世界）。</para>
+    /// <para>只读，不改 Penumbra 的文件；读不到 / 没条目 = <see cref="Guid.Empty"/>（10 秒后重试）。</para>
+    /// </summary>
+    private Guid ResolveRoleBindingCollection(string npcName)
+    {
+        if (string.IsNullOrWhiteSpace(npcName))
+            return Guid.Empty;
+
+        var now = DateTime.UtcNow;
+        if (npcName == _roleName && _roleReadTime != DateTime.MinValue
+            && (now - _roleReadTime).TotalSeconds < 10)
+        {
+            return _roleCollection;
+        }
+
+        _roleName       = npcName;
+        _roleReadTime   = now;
+        _roleCollection = Guid.Empty;
+
+        try
+        {
+            var path = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "XIVLauncherCN", "pluginConfigs", "Penumbra", "active_collections.json");
+            if (!File.Exists(path))
+                return Guid.Empty;
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (!doc.RootElement.TryGetProperty("Individuals", out var inds)
+                || inds.ValueKind != JsonValueKind.Array)
+            {
+                return Guid.Empty;
+            }
+
+            foreach (var it in inds.EnumerateArray())
+            {
+                if (it.ValueKind != JsonValueKind.Object)
+                    continue;
+                if (!it.TryGetProperty("Type", out var type) || type.GetString() != "Player")
+                    continue;
+                if (!it.TryGetProperty("PlayerName", out var pn) || pn.GetString() != npcName)
+                    continue;
+                if (it.TryGetProperty("Collection", out var col)
+                    && col.GetString() is { } colStr
+                    && Guid.TryParse(colStr, out var g)
+                    && g != Guid.Empty)
+                {
+                    _roleCollection = g;
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // 读不到就下个 10 秒再试；绝不因为读盘影响她本人
+        }
+
+        return _roleCollection;
+    }
+
+    /// <summary>
+    /// v0.18.69.28/29：她的名字刚被补写 / 点亮完成 ——
+    /// ① 下一帧立刻回读核对（把计时清零）；② 让 Penumbra 对她重画一次，
     /// 好让「角色绑定」（按名字匹配 collection）重新结算。2 秒内最多一次（见 RedrawThrottled）。
     /// 副 NPC 也走这里（SubNpcManager.OnNameRepaired 指向本方法）。
     /// </summary>
@@ -393,23 +471,37 @@ public sealed unsafe class NpcController : IDisposable
         if (_penumbra is null)
             return;
 
+        _penumbraCheckTimer = 0f;   // 下一帧立刻核对（不等 1s 那一拍）
+
         if (!_penumbra.IsPenumbraRunning)
             return;
 
+        Core.PenumbraBridge.Trace($"索引={objectIndex} 名字已补写/点亮 → 请求 Redraw");
         _penumbra.RedrawThrottled(objectIndex);
     }
 
     /// <summary>
-    /// v0.18.69.28：回读 Penumbra 侧对 <paramref name="objectIndex"/> 的真实指派，不对就补挂。
+    /// v0.18.69.28/29：每秒回读 Penumbra 侧对 <paramref name="objectIndex"/> 的真实指派。
     ///
-    /// <para>判据（Penumbra 文档）：<c>Valid &amp;&amp; Assigned &amp;&amp; Id == 想要的分组</c>。</para>
-    /// <para>三种落空都会被它兜住：进游戏时 Penumbra 还没就绪 / 对象还没被认出 / 中途被清掉。
-    /// 已成功挂过一次之后再掉 → 补挂成功要补 Redraw，否则模型已按旧分组构建、看不出变化。</para>
+    /// <para><b>想要哪个分组：</b>优先用 SmartNpc 面板选的「Penumbra 个人分组」；没选就用
+    /// Penumbra 自己的「角色绑定」（<see cref="ResolveRoleBindingCollection"/>）。</para>
+    /// <para><b>判据</b>（Penumbra 文档）：<c>Valid &amp;&amp; Assigned &amp;&amp; Id == 想要的</c>。</para>
+    /// <para>v0.18.69.29：不管有没有选中分组，每秒都把真实回读写进 <c>penumbra-watch.txt</c>
+    /// （状态变化才记一行）。用户反馈「刷新后自动被归到默认分组」——这份日志能直接看出
+    /// Penumbra 眼里她算不算有效标识、挂的是哪个分组、补挂调用的返回码。</para>
     /// </summary>
-    private void VerifyPenumbra(int objectIndex, Guid wantId)
+    private void VerifyPenumbra(int objectIndex, Guid configCollection)
     {
         if (_penumbra is null)
+        {
+            const string nullSig = "null";
+            if (nullSig != _penumbraLastSig)
+            {
+                _penumbraLastSig = nullSig;
+                Core.PenumbraBridge.Trace($"索引={objectIndex} Penumbra 桥接为空（构造失败？）");
+            }
             return;
+        }
 
         // Penumbra 没开/没就绪：不硬调（否则每秒一条异常日志），只记一次现场变化。
         if (!_penumbra.IsPenumbraRunning)
@@ -424,41 +516,62 @@ public sealed unsafe class NpcController : IDisposable
             return;
         }
 
+        var wantedName = Core.NpcNaming.EffectiveName(_config?.NpcName, _npc?.GameAssignedName ?? string.Empty);
+        var nameNow    = _npc is { } h2 ? Core.NpcNaming.ReadName(h2.Address) : string.Empty;
+        var roleId     = ResolveRoleBindingCollection(wantedName);
+        var wantId     = configCollection != Guid.Empty ? configCollection : roleId;
+        var wantSource = configCollection != Guid.Empty ? "面板" : roleId != Guid.Empty ? "角色绑定" : "无";
+
         var (valid, assigned, curId, curName) = _penumbra.GetAssignment(objectIndex);
+
+        var state = $"{(valid ? 1 : 0)}{(assigned ? 1 : 0)}{curId:N}|{wantId:N}|{nameNow}";
+        if (state != _penumbraLastState)
+        {
+            _penumbraLastState = state;
+            Core.PenumbraBridge.Trace(
+                $"索引={objectIndex} 回读：valid={(valid ? 1 : 0)} assigned={(assigned ? 1 : 0)} "
+                + $"实际={curId.ToString("N")}「{curName}」｜她名={(nameNow == wantedName ? "OK:\"" + nameNow + "\"" : "不符:\"" + nameNow + "\"")}"
+                + $"｜目标({wantSource})={(wantId == Guid.Empty ? "无" : wantId.ToString("N") + "「" + _penumbra.Describe(wantId) + "」")}");
+        }
+
+        if (wantId == Guid.Empty)
+            return;   // 不知道她该挂哪个分组：只观察，不动手
+
         if (valid && assigned && curId == wantId)
         {
+            if (_penumbraWasBad)
+            {
+                _penumbraWasBad = false;
+                Core.PenumbraBridge.Trace($"索引={objectIndex} 回读已对（{wantSource}→「{_penumbra.Describe(wantId)}」）→ Redraw");
+                _penumbra.RedrawThrottled(objectIndex, 1.0);
+            }
             _penumbraAssignedOnce = true;
             _penumbraWarned = false;
             return;
         }
 
-        // 状态签名去重：相同现场只记一行，避免每秒检查刷满追踪文件。
-        var sig = $"{(valid ? "1" : "0")}{(assigned ? "1" : "0")}{curId:N}";
-        var isNewSig = sig != _penumbraLastSig;
+        _penumbraWasBad = true;
 
-        var (ok, msg) = _penumbra.AssignToObject(objectIndex, wantId);
-        var needRedraw = ok && _penumbraAssignedOnce;
-
-        if (isNewSig || ok)
+        // 不对（标识无效 / 没指派 / 指派到别的分组）→ 按对象索引显式补挂。
+        // allowCreateNew=true：该标识没有个体指派时让 Penumbra 新建一条；
+        // allowDelete=false：这里绝不删任何东西。
+        var (ok, msg) = _penumbra.AssignToObject(objectIndex, wantId, logInfo: false);
+        var actSig = $"{objectIndex}:{wantId:N}:{ok}:{msg}";
+        if (actSig != _penumbraLastActionSig)
         {
-            _penumbraLastSig = ok ? "ok" : sig;
-            var found = !valid ? "对象未被认出" : assigned ? $"挂着「{curName}」" : "无个人指派";
-            var wantedLabel = string.IsNullOrEmpty(_config?.PenumbraCollectionName)
-                ? wantId.ToString("N")
-                : _config!.PenumbraCollectionName;
+            _penumbraLastActionSig = actSig;
             Core.PenumbraBridge.Trace(
-                $"索引={objectIndex} 想要=「{wantedLabel}」({wantId:N}) 读回={found} → 补挂{(ok ? "成功" : "失败：" + msg)}"
-                + (needRedraw ? " + Redraw" : string.Empty));
+                $"索引={objectIndex} 补挂({wantSource})「{_penumbra.Describe(wantId)}」({wantId:N}) → "
+                + (ok ? "成功" : "失败：" + msg));
         }
 
         if (ok)
         {
-            if (needRedraw)
-                _penumbra.Redraw(objectIndex);
+            _penumbra.RedrawThrottled(objectIndex, 1.0);
             _penumbraAssignedOnce = true;
             _penumbraWarned = false;
-            _log.Information("[SmartNpc] Penumbra 分组补挂成功（索引 {0}{1}）：{2}",
-                objectIndex, needRedraw ? "，已补 Redraw" : string.Empty, msg);
+            _log.Information("[SmartNpc] Penumbra 分组补挂成功（索引 {0}，{1}→「{2}」）：{3}",
+                objectIndex, wantSource, _penumbra.Describe(wantId), msg);
         }
         else if (!_penumbraWarned)
         {
@@ -873,6 +986,9 @@ public sealed unsafe class NpcController : IDisposable
             _penumbraAssignedOnce = ok;
             _penumbraCheckTimer   = 0f;   // 召唤后下一帧就回读一次，确认 Penumbra 真的认了
             _penumbraLastSig      = ok ? "ok" : string.Empty;
+            _penumbraLastState    = string.Empty;
+            _penumbraLastActionSig = string.Empty;
+            _penumbraWasBad       = false;
             _penumbraWarned       = false;
         }
 
@@ -982,6 +1098,9 @@ public sealed unsafe class NpcController : IDisposable
             _penumbraAssignedOnce = false;
             _penumbraWarned       = false;
             _penumbraLastSig      = string.Empty;
+            _penumbraLastState    = string.Empty;
+            _penumbraLastActionSig = string.Empty;
+            _penumbraWasBad       = false;
             _penumbraCheckTimer   = 0f;
 
             NpcFactory.Despawn(handle);
@@ -1567,16 +1686,16 @@ public sealed unsafe class NpcController : IDisposable
                 }
             }
 
-            // ── v0.18.69.28：Penumbra 分组核对（进游戏绑不上 / 半路掉 → 每秒自愈）──
-            if (_penumbra is not null && (_config?.PenumbraCollectionId ?? Guid.Empty) is var wantCollection
-                && wantCollection != Guid.Empty)
+            // ── v0.18.69.28/29：Penumbra 分组核对（每秒，**始终运行**）──
+            // 想要的分组：面板选的（config.PenumbraCollectionId）优先，没选就用 Penumbra 自己的
+            // 「角色绑定」（ResolveRoleBindingCollection 读 active_collections.json）。
+            // 不管有没有目标都回读并记 penumbra-watch.txt（变化才记），用来直接看清
+            // 「刷新后被归到默认分组」时 Penumbra 眼里的 valid/assigned/分组 id。
+            _penumbraCheckTimer -= _delta;
+            if (_penumbraCheckTimer <= 0f)
             {
-                _penumbraCheckTimer -= _delta;
-                if (_penumbraCheckTimer <= 0f)
-                {
-                    _penumbraCheckTimer = PenumbraCheckSeconds;
-                    VerifyPenumbra(npcHandle.ObjectIndex, wantCollection);
-                }
+                _penumbraCheckTimer = PenumbraCheckSeconds;
+                VerifyPenumbra(npcHandle.ObjectIndex, _config?.PenumbraCollectionId ?? Guid.Empty);
             }
 
             // v0.18.49 气泡生命周期由我们托管：到点 / 换人（换区重召唤）就收回。
