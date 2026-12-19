@@ -249,6 +249,7 @@ public sealed unsafe class NpcController : IDisposable
         SubNpcs = new SubNpcManager(_log);
         SubNpcs.Attach(objectTable, clientState, chat, data, config, condition, _glamourer);
         SubNpcs.ConfigSaveRequested = SaveConfig;
+        SubNpcs.OnNameRepaired = OnNpcNameRepaired;   // v0.18.69.28：副 NPC 名字补写后也让 Penumbra 重画
 
         _framework.Update += OnFrameworkUpdate;
     }
@@ -289,8 +290,9 @@ public sealed unsafe class NpcController : IDisposable
     // （头顶名牌 / 目标信息栏 / Penumbra·Glamourer 的对象列表）全都拿到空串。
     // 副 NPC 自 0.18.69.24 就有"点亮补写 + 每 0.5s 核对重写"，所以它们没事；
     // 主 NPC 只在召唤/改名时写一次，一旦被清就永远空着 —— 这就是"主 NPC 独有"的原因。
-    private const float NameCheckSeconds = 0.5f;
-    private float _nameCheckTimer;
+    // v0.18.69.28：名字核对从"每 0.5s"改成"每帧"（见 OnFrameworkUpdate）——
+    // Penumbra 的「角色绑定」是按对象名字匹配 collection 的，名字空着的窗口越短越好。
+    // 每帧成本 = 读最多 64 字节 + 字符串比较，不一致才写（被清的频率只有几分钟一次）。
 
     // ── v0.18.69.28 Penumbra 分组绑定重申 ──
     //
@@ -379,6 +381,22 @@ public sealed unsafe class NpcController : IDisposable
             var (_, msg) = _penumbra.ClearObject(handle.ObjectIndex);
             _chat?.Print($"[SmartNpc] Penumbra {msg}。");
         }
+    }
+
+    /// <summary>
+    /// v0.18.69.28：她的名字刚被补写 / 点亮完成 —— 让 Penumbra 对她重画一次，
+    /// 好让「角色绑定」（按名字匹配 collection）重新结算。2 秒内最多一次（见 RedrawThrottled）。
+    /// 副 NPC 也走这里（SubNpcManager.OnNameRepaired 指向本方法）。
+    /// </summary>
+    internal void OnNpcNameRepaired(int objectIndex)
+    {
+        if (_penumbra is null)
+            return;
+
+        if (!_penumbra.IsPenumbraRunning)
+            return;
+
+        _penumbra.RedrawThrottled(objectIndex);
     }
 
     /// <summary>
@@ -534,7 +552,6 @@ public sealed unsafe class NpcController : IDisposable
         SaveConfig();
 
         _appearance.ApplyDesign(design);
-        _nameCheckTimer = 0f;   // 换装会重建外观、顺手冲掉名字 —— 下一帧立刻补写（v0.18.69.27）
         _log.Information("[SmartNpc] 已套用 Glamourer 设计「{0}」。", name);
         _chat?.Print($"[SmartNpc] 换上了「{name}」。");
         return true;
@@ -570,7 +587,6 @@ public sealed unsafe class NpcController : IDisposable
             return;
 
         _appearance.ApplyDesign(design);
-        _nameCheckTimer = 0f;   // 同上：召唤后套设计也会冲掉名字（v0.18.69.27）
     }
 
     /// <summary>把设置窗口里的配置推给各个运行模块（即时生效，不需重新召唤）。</summary>
@@ -1535,21 +1551,19 @@ public sealed unsafe class NpcController : IDisposable
             if (VoiceTuning.PresetId > 0)
                 NpcVoice.ApplyPreset((Character*)npcHandle.Address, VoiceTuning.PresetId);
 
-            // ── v0.18.69.27 名字重申（与副 NPC 0.18.69.24 同款）──
-            // 名字缓冲会被"某个人"把首字节清 0（见字段处的现场记录），只写一次必然失效。
-            // 这里每 0.5s 读回比一次，不一致就补写：读 8 字节 + 可能写 6 字节，开销可忽略。
+            // ── v0.18.69.27/28 名字重申（每帧读回比对）──
+            // 名字缓冲会被清掉首字节（现场：go-dump 里 E7→00；点亮/换装时必发生，玩着也会偶发）。
+            // Penumbra 的「角色绑定」按对象名字匹配 collection —— 名字一空，她就回退到默认分组，
+            // mod 不生效，人工重新指定才会刷新。这里每帧比对，不一致立刻补写并让 Penumbra 重画。
             // ⚠️ 只比名字、不碰别的字段：写错了也只是名字不对，绝不会影响她本人。
-            _nameCheckTimer -= _delta;
-            if (_nameCheckTimer <= 0f)
             {
-                _nameCheckTimer = NameCheckSeconds;
-
                 var wantedName = Core.NpcNaming.EffectiveName(_config?.NpcName, _npc.GameAssignedName);
                 var foundName  = Core.NpcNaming.ReadName(npcHandle.Address);
                 if (!string.Equals(foundName, wantedName, StringComparison.Ordinal))
                 {
-                    Core.NpcNaming.TraceRewrite(npcHandle.Address, "周期补写", wantedName, foundName);
+                    Core.NpcNaming.TraceRewrite(npcHandle.Address, "补写", wantedName, foundName);
                     Core.NpcNaming.WriteName(npcHandle.Address, wantedName);
+                    OnNpcNameRepaired(npcHandle.ObjectIndex);
                 }
             }
 
@@ -1640,10 +1654,11 @@ public sealed unsafe class NpcController : IDisposable
             _spawnDraw = null;
             Diag?.Write(BuildDiagnostics(ok ? "点亮成功" : "点亮失败：" + message));
 
-            // ⚠️ v0.18.69.27：点亮过程会重建绘制/外观，名字缓冲就在这一刻被清成空
-            // （副 NPC 0.18.69.24 已踩过同一个坑）。这里把核对计时清零，
-            // 下一帧立刻补写一次，不用等 0.5s 那一拍。
-            _nameCheckTimer = 0f;
+            // ⚠️ v0.18.69.27/28：点亮过程会重建绘制/外观，名字缓冲就在这一刻被清成空
+            // （副 NPC 0.18.69.24 已踩过同一个坑）。每帧的名字核对下一帧立刻补写；
+            // 这里再让 Penumbra 重算一次该对象的 collection —— 点亮期名字为空时它可能已经
+            // 给角色绑定结算错了，不重画就一直挂着默认分组（用户"人工重新指定才生效"）。
+            OnNpcNameRepaired(_npc.ObjectIndex);
 
             // v0.18.37：点亮是"她真正出现在世界上"的那一刻 —— 强制留一行对照采样。
             NpcTargetable.Apply(

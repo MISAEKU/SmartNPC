@@ -42,6 +42,9 @@ public sealed unsafe class SubNpcManager
     /// <summary>由主控制器接上（复用同一条存档通道）。</summary>
     public Action? ConfigSaveRequested { get; set; }
 
+    /// <summary>v0.18.69.28：副 NPC 名字被补写后通知主控制器（让 Penumbra 重画一次）。</summary>
+    public Action<int>? OnNameRepaired { get; set; }
+
     private void SaveConfig() => ConfigSaveRequested?.Invoke();
 
     /// <summary>点亮结束后的站稳时长（与主 NPC 同值）。</summary>
@@ -749,16 +752,19 @@ public sealed unsafe class SubNpcManager
             NpcVoice.ApplyPreset((Character*)handle.Address, presetId);
         NpcBalloon.Tick((Character*)handle.Address);
 
-        // ── 名字重申（v0.18.69.23 五轮，用户反馈「头上的 ID 没跟着她起的名字」）──
-        // 召唤时只写一次会被后续的模型重建/换装盖掉：每 0.5s 读回名字缓冲核对，
-        // 不等于配置名（留空 = 游戏分配的默认名）就补写。读比对是纯内存操作，开销可忽略。
-        rt.NameCheckTimer -= delta;
-        if (rt.NameCheckTimer <= 0f)
+        // ── 名字重申（v0.18.69.23 起；v0.18.69.28 改成每帧）──
+        // 模型重建/换装会把名字缓冲清成空。Penumbra 的「角色绑定」按对象名字匹配 collection
+        // —— 名字空着的窗口越短越好：每帧读回比对，不一致立刻补写并请 Penumbra 重画。
+        rt.NameCheckTimer = 0f;
         {
-            rt.NameCheckTimer = 0.5f;
             var wantedName = NpcNaming.EffectiveName(setting.Name, handle.GameAssignedName);
-            if (!string.Equals(NpcNaming.ReadName(handle.Address), wantedName, StringComparison.Ordinal))
+            var foundName  = NpcNaming.ReadName(handle.Address);
+            if (!string.Equals(foundName, wantedName, StringComparison.Ordinal))
+            {
+                NpcNaming.TraceRewrite(handle.Address, $"副{slot + 1}补写", wantedName, foundName);
                 NpcNaming.WriteName(handle.Address, wantedName);
+                OnNameRepaired?.Invoke(handle.ObjectIndex);
+            }
         }
 
         if (rt.Motion is null || rt.Animator is null || rt.Brain is null || rt.Behaviour is null)

@@ -278,6 +278,25 @@ public sealed class PenumbraBridge
         }
     }
 
+    private readonly Dictionary<int, DateTime> _lastRedraw = new();
+
+    /// <summary>
+    /// v0.18.69.28：节流版 redraw —— 名字被清后补写成功、点亮完成时调用：
+    /// 让 Penumbra 按正确名字重新结算「角色绑定」并重画外观。同一对象 2 秒内只做一次。
+    /// </summary>
+    public void RedrawThrottled(int objectIndex, double minIntervalSeconds = 2.0)
+    {
+        var now = DateTime.UtcNow;
+        if (_lastRedraw.TryGetValue(objectIndex, out var last)
+            && (now - last).TotalSeconds < minIntervalSeconds)
+        {
+            return;
+        }
+
+        _lastRedraw[objectIndex] = now;
+        Redraw(objectIndex);
+    }
+
     private static string Describe((Guid, string)? previous)
         => previous is { } p && !string.IsNullOrEmpty(p.Item2) ? p.Item2 : "无";
 }
