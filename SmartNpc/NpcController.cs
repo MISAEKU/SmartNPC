@@ -461,6 +461,31 @@ public sealed unsafe class NpcController : IDisposable
     }
 
     /// <summary>
+    /// v0.18.69.30：立刻核对并补写她的名字缓冲（<c>GameObject+0x30</c>），不一致才写。
+    ///
+    /// <para><b>为什么要在这些时刻紧跟调用：</b>Penumbra 的「角色绑定」是按对象名字匹配
+    /// <c>active_collections.json</c> 的 <c>Individuals</c>。它给对象结算分组只发生在
+    /// 「认出这个对象」的那一刻 —— 那一瞬间名字是空的（点亮 / 建模 / 换设计把首字节清成 00），
+    /// 它就把她当"没名字的对象"记成默认分组，事后名字写回来也不会自己重算（API 回
+    /// <c>InvalidIdentifier</c> / <c>读回=对象未被认出</c>），只能人工重新指定/刷新。
+    /// 所以每个可能重建绘制或模型的步骤**之后立刻**把名字写回，别让它看到空名字。</para>
+    /// </summary>
+    private void EnsureNpcName(string stage)
+    {
+        if (_npc is not { IsAlive: true } handle)
+            return;
+
+        var wanted = Core.NpcNaming.EffectiveName(_config?.NpcName, handle.GameAssignedName);
+        var found  = Core.NpcNaming.ReadName(handle.Address);
+        if (string.Equals(found, wanted, StringComparison.Ordinal))
+            return;
+
+        // 追踪 reason 带阶段名（name-watch.txt 里能直接看出是哪一步把名字清掉的）
+        Core.NpcNaming.TraceRewrite(handle.Address, stage, wanted, found);
+        Core.NpcNaming.WriteName(handle.Address, wanted);
+    }
+
+    /// <summary>
     /// v0.18.69.28/29：她的名字刚被补写 / 点亮完成 ——
     /// ① 下一帧立刻回读核对（把计时清零）；② 让 Penumbra 对她重画一次，
     /// 好让「角色绑定」（按名字匹配 collection）重新结算。2 秒内最多一次（见 RedrawThrottled）。
@@ -973,6 +998,9 @@ public sealed unsafe class NpcController : IDisposable
 
         _appearance.Bind(handle);
 
+        // v0.18.69.30：对象一造出来就先把名字写好（赶在 Penumbra 认出她之前 —— 它按名字匹配角色绑定）
+        EnsureNpcName("创建");
+
         // v0.18.55：Penumbra 个人分组 —— 必须赶在 PrepareModel **之前**挂，
         // 这样她的资源从第一次加载起就按该分组解析，天然生效、无需补 redraw。
         var penumbraId = _config?.PenumbraCollectionId ?? Guid.Empty;
@@ -998,6 +1026,7 @@ public sealed unsafe class NpcController : IDisposable
         DumpActionNames();
 
         ApplySettings(_config!);
+        EnsureNpcName("设置后");   // v0.18.69.30：ApplySettings 的变更侦测可能跳过写名，这里兜底
         _animator.Bind(handle);
         _brain.Bind(handle);
 
@@ -1057,6 +1086,9 @@ public sealed unsafe class NpcController : IDisposable
             _log.Warning("[SmartNpc] 模型准备失败（拿不到玩家或对象已失效），仍继续尝试点亮。");
         }
 
+        // v0.18.69.30：建模/重建模型会清名字缓冲 → 立刻补写，别让 Penumbra 在空名字时认出她
+        EnsureNpcName("建模后");
+
         // ⚠️ 而且**不能在这里用 IFramework.RunOnTick**：召唤是玩家点按钮/输指令触发的，
         // 那时不在 framework 线程上，RunOnTick 的回调根本不会被执行（实测：日志只有"已创建"，
         // 后面什么都没有）。所以这里只**记下状态**，由每帧回调 OnFrameworkUpdate 去推进。
@@ -1064,6 +1096,7 @@ public sealed unsafe class NpcController : IDisposable
 
         // 召唤成功后：如果配置里记了 Glamourer 设计，就直接套上。
         ApplyConfiguredDesign();
+        EnsureNpcName("套设计后");   // v0.18.69.30：Glamourer 换装/重建也会清名字
 
         // 能看到但点不到 → 走 v0.18.37 的统一出口（并且**强制**留一行采样：
         // 这一行就是"刚召唤出来"那一瞬间的现场，和换区之后的现场对照用）。
@@ -1077,6 +1110,8 @@ public sealed unsafe class NpcController : IDisposable
         // 嗓音预设：造出来就先写一次（之后每帧保持）。
         if (VoiceTuning.PresetId > 0)
             NpcVoice.ApplyPreset((Character*)handle.Address, VoiceTuning.PresetId);
+
+        EnsureNpcName("点亮前");   // v0.18.69.30：点亮（EnableDraw）前最后确认一次名字在位
 
         if (announce)
             _chat?.Print("[SmartNpc] 她正在走过来……");
@@ -1767,11 +1802,21 @@ public sealed unsafe class NpcController : IDisposable
         // 推进「点亮绘制」的分帧状态机。
         if (_spawnDraw is not null && _npc is not null)
         {
-            if (!_spawnDraw.Step(_npc, out var ok, out var message))
+            var spawnDone = _spawnDraw.Step(_npc, out var ok, out var message);
+
+            // v0.18.69.30：点亮期间 EnableDraw / 游戏重建绘制对象会把名字首字节清成 00 ——
+            // 每帧紧跟状态机之后立刻核对补写（不等上一段每帧核对的下一帧），
+            // 尽量让名字空着的窗口缩到"同一帧内已写回"，不给 Penumbra 拿空名字认出她的机会。
+            EnsureNpcName("点亮中");
+
+            if (!spawnDone)
                 return;
 
             _spawnDraw = null;
             Diag?.Write(BuildDiagnostics(ok ? "点亮成功" : "点亮失败：" + message));
+
+            // v0.18.69.30：点亮完成这一刻再确认一次（成败都要 —— 失败时对象也重建过绘制字段）
+            EnsureNpcName("点亮完成");
 
             // ⚠️ v0.18.69.27/28：点亮过程会重建绘制/外观，名字缓冲就在这一刻被清成空
             // （副 NPC 0.18.69.24 已踩过同一个坑）。每帧的名字核对下一帧立刻补写；
