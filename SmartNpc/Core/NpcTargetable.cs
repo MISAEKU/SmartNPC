@@ -73,6 +73,17 @@ internal static unsafe class NpcTargetable
     private static DateTime _lastTrace = DateTime.MinValue;
 
     /// <summary>
+    /// v0.18.69.31 第二道闸：对象是否还「活着」到可以碰。
+    /// 游戏销毁对象时先把 GameObject 首 8 字节（vtable 指针）清零；此时地址非空、
+    /// 甚至 IsAlive 都还是 true，但任何虚调用（如 IsObjectOnScreen 里的
+    /// <c>call [rax+0x178]</c>，rax = *(nint*)npc = 0）立刻访问冲突 0xC0000005。
+    /// 调用方（NpcController / SubNpcManager）已先用对象表校验；这里只做最后一道
+    /// 兜底，便宜且不依赖任何宿主状态。
+    /// </summary>
+    private static bool IsLiveObject(GameObject* npc)
+        => npc != null && *(nint*)npc != nint.Zero;
+
+    /// <summary>
     /// 每帧保持她"可被选中"。
     /// </summary>
     /// <param name="npc">她的 GameObject*。</param>
@@ -82,7 +93,7 @@ internal static unsafe class NpcTargetable
     /// <param name="ourIndex">我们建她时用的对象表索引（-1 = 不记录）。</param>
     public static void Apply(GameObject* npc, GameObject* player, bool want, bool forceTrace = false, int ourIndex = -1)
     {
-        if (npc == null)
+        if (npc == null || !IsLiveObject(npc))
             return;
 
         try
@@ -323,7 +334,7 @@ internal static unsafe class NpcTargetable
     /// </summary>
     public static void TraceDeselect(GameObject* npc)
     {
-        if (npc == null) { _lastTargetWasHer = false; return; }
+        if (npc == null || !IsLiveObject(npc)) { _lastTargetWasHer = false; return; }
 
         TargetSystem* ts;
         try { ts = TargetSystem.Instance(); }
@@ -453,7 +464,7 @@ internal static unsafe class NpcTargetable
             for (var i = 0; i < count; ++i)
             {
                 var npc = npcs[i];
-                if (npc is null)
+                if (npc is null || !IsLiveObject(npc))
                     continue;
 
                 var self    = (nint)npc;

@@ -1665,7 +1665,23 @@ public sealed unsafe class NpcController : IDisposable
         //      的「她 vs 玩家」对照落盘 target-trace.txt —— 换区前后各留一段，
         //      哪一位不一样就是哪一位在作祟。不靠猜。
         // 放在所有提前 return 之前：她刚被造出来、还在等点亮时也要保持。
-        if (_npc is { } npcHandle && npcHandle.IsAlive && npcHandle.Address != nint.Zero)
+        //
+        // ⚡ v0.18.69.31：碰她任何字段之前，先确认她真的还在对象表里（ClientObjectManager 与创建同源）。
+        // 这一段每帧都会调原生：Targetable.Apply / TickClick / TraceDeselect（→ IsObjectOnScreen /
+        // IsObjectInViewRange）/ 名字读写 / NpcVoice / NpcBalloon。游戏销毁对象（换区 / 被清理）后
+        // 内存先被清空（GameObject 首 8 字节 vtable 指针 = 0），而下方的 60 帧失效校验排在这一段之后
+        // —— crash-20261219_224152 实测：TraceDeselect → IsObjectOnScreen → `call [rax+0x178]`
+        // 时 rax = [npc] = 0 → 读 0x178 访问冲突（0xC0000005）；历史 crashhandler 同栈 9 次。
+        // 这里先用同一张表验一次；不在表里就整段跳过（下面的失效计数与自动重召唤照常接管）。
+        var npcObjectPresent = false;
+        if (_npc is { } guardHandle && guardHandle.IsAlive && guardHandle.Address != nint.Zero)
+        {
+            var guardCom = ClientObjectManager.Instance();
+            var guardObj = guardCom is null ? null : guardCom->GetObjectByIndex(guardHandle.ObjectIndex);
+            npcObjectPresent = guardObj is not null && (nint)guardObj == guardHandle.Address;
+        }
+
+        if (_npc is { } npcHandle && npcHandle.IsAlive && npcHandle.Address != nint.Zero && npcObjectPresent)
         {
             var npcGo = (GameObject*)npcHandle.Address;
             var playerGo = player0 is not null && player0.Address != nint.Zero
