@@ -24,7 +24,7 @@
   </Target>
 
   <PropertyGroup>
-    <Version>0.18.69.27</Version>
+    <Version>0.18.69.28</Version>
     <AssemblyName>SmartNpc</AssemblyName>
     <RootNamespace>SmartNpc</RootNamespace>
     <Nullable>enable</Nullable>
@@ -49,17 +49,23 @@
     Penumbra.Api（v0.18.55 个人分组用）：
     Dalamud IPC 要求订阅端与提供端泛型类型完全一致，Penumbra 所有改状态的接口
     返回值里带自定义枚举 PenumbraApiEc —— 手写通道名无法匹配，必须引用官方 Api。
-    路径指向本机已安装的 Penumbra（只当编译引用；运行时 Penumbra 没装也只是功能降级，不会崩）。
+
+    ⚠️⚠️ v0.18.69.28：必须 Private=true 随插件一起打包，**不能**只当编译引用！
+    以前 Private=false 时，运行期插件自己的 AssemblyLoadContext 找不到 Penumbra.Api
+    （Dalamud 只在这个 ALC 里按插件目录找）→ 启动即
+    `FileNotFoundException: Penumbra.Api, Version=1.7.2.4` → 整条分组链路不可用。
+    其它带 Penumbra 集成的插件（CustomizePlus / Dancy / Glamourer / Kitsis …）都是把
+    Penumbra.Api.dll 放进自己目录的，这就是标准做法。Luna.dll 同理（IpcSubscribers 基类）。
   -->
   <ItemGroup Condition="Exists('$(appdata)\XIVLauncherCN\installedPlugins\Penumbra\1.7.2.4\Penumbra.Api.dll')">
     <Reference Include="Penumbra.Api">
       <HintPath>$(appdata)\XIVLauncherCN\installedPlugins\Penumbra\1.7.2.4\Penumbra.Api.dll</HintPath>
-      <Private>false</Private>
+      <Private>true</Private>
     </Reference>
-    <!-- IpcSubscribers 的基类 FuncSubscriber/ActionSubscriber 在 Luna.dll 里（Penumbra 自带，进程内已加载）。 -->
+    <!-- IpcSubscribers 的基类 FuncSubscriber/ActionSubscriber 在 Luna.dll 里（Penumbra 自带）。 -->
     <Reference Include="Luna">
       <HintPath>$(appdata)\XIVLauncherCN\installedPlugins\Penumbra\1.7.2.4\Luna.dll</HintPath>
-      <Private>false</Private>
+      <Private>true</Private>
     </Reference>
   </ItemGroup>
 

@@ -292,6 +292,19 @@ public sealed unsafe class NpcController : IDisposable
     private const float NameCheckSeconds = 0.5f;
     private float _nameCheckTimer;
 
+    // ── v0.18.69.28 Penumbra 分组绑定重申 ──
+    //
+    // 用户反馈「主角色 mod 指定通道很不稳定，经常进游戏后没有绑定，要人工重新指定刷新才生效」。
+    // 旧实现只在召唤那一刻调一次 SetCollectionForObject —— 进游戏自动召唤时 Penumbra 可能
+    // 还没就绪 / 对象还没被它认出 / 调用落空，之后就再没人补，只能手动重选（带了 Redraw 才生效）。
+    // 现在每 1 秒回读 GetCollectionForObject 核对一次，没挂上就补挂，
+    // 掉过之后再挂上就补一次 Redraw（模型已经建好，不 redraw 不生效）。
+    private const float PenumbraCheckSeconds = 1.0f;
+    private float _penumbraCheckTimer;
+    private bool  _penumbraAssignedOnce;   // 本对象是否曾成功挂上过
+    private bool  _penumbraWarned;         // 补挂失败是否已提示过（每秒重试不刷屏）
+    private string _penumbraLastSig = string.Empty;   // 追踪去重
+
     /// <summary>读不到就是空列表——面板据此显示"Glamourer 没装/没找到设计"。</summary>
     public IReadOnlyList<(Guid Id, string Name)> GetDesigns()
         => _glamourer?.GetDesigns() ?? new List<(Guid, string)>();
@@ -329,7 +342,13 @@ public sealed unsafe class NpcController : IDisposable
         {
             var (ok, msg) = _penumbra.AssignToObject(handle.ObjectIndex, id);
             if (ok)
+            {
                 _penumbra.Redraw(handle.ObjectIndex);   // 她已经在场，补 redraw 让 mod 立刻生效
+                _penumbraAssignedOnce = true;
+                _penumbraCheckTimer   = 0f;             // 下一帧回读核对一次
+                _penumbraLastSig      = "ok";
+                _penumbraWarned       = false;
+            }
             else
                 error = msg;
 
@@ -350,12 +369,70 @@ public sealed unsafe class NpcController : IDisposable
 
         _config.PenumbraCollectionId   = Guid.Empty;
         _config.PenumbraCollectionName = string.Empty;
+        _penumbraAssignedOnce = false;
+        _penumbraWarned       = false;
+        _penumbraLastSig      = string.Empty;
         SaveConfig();
 
         if (_npc is { IsAlive: true } handle && _penumbra is not null)
         {
             var (_, msg) = _penumbra.ClearObject(handle.ObjectIndex);
             _chat?.Print($"[SmartNpc] Penumbra {msg}。");
+        }
+    }
+
+    /// <summary>
+    /// v0.18.69.28：回读 Penumbra 侧对 <paramref name="objectIndex"/> 的真实指派，不对就补挂。
+    ///
+    /// <para>判据（Penumbra 文档）：<c>Valid &amp;&amp; Assigned &amp;&amp; Id == 想要的分组</c>。</para>
+    /// <para>三种落空都会被它兜住：进游戏时 Penumbra 还没就绪 / 对象还没被认出 / 中途被清掉。
+    /// 已成功挂过一次之后再掉 → 补挂成功要补 Redraw，否则模型已按旧分组构建、看不出变化。</para>
+    /// </summary>
+    private void VerifyPenumbra(int objectIndex, Guid wantId)
+    {
+        if (_penumbra is null)
+            return;
+
+        var (valid, assigned, curId, curName) = _penumbra.GetAssignment(objectIndex);
+        if (valid && assigned && curId == wantId)
+        {
+            _penumbraAssignedOnce = true;
+            _penumbraWarned = false;
+            return;
+        }
+
+        // 状态签名去重：相同现场只记一行，避免每秒检查刷满追踪文件。
+        var sig = $"{(valid ? "1" : "0")}{(assigned ? "1" : "0")}{curId:N}";
+        var isNewSig = sig != _penumbraLastSig;
+
+        var (ok, msg) = _penumbra.AssignToObject(objectIndex, wantId);
+        var needRedraw = ok && _penumbraAssignedOnce;
+
+        if (isNewSig || ok)
+        {
+            _penumbraLastSig = ok ? "ok" : sig;
+            var found = !valid ? "对象未被认出" : assigned ? $"挂着「{curName}」" : "无个人指派";
+            var wantedLabel = string.IsNullOrEmpty(_config?.PenumbraCollectionName)
+                ? wantId.ToString("N")
+                : _config!.PenumbraCollectionName;
+            Core.PenumbraBridge.Trace(
+                $"索引={objectIndex} 想要=「{wantedLabel}」({wantId:N}) 读回={found} → 补挂{(ok ? "成功" : "失败：" + msg)}"
+                + (needRedraw ? " + Redraw" : string.Empty));
+        }
+
+        if (ok)
+        {
+            if (needRedraw)
+                _penumbra.Redraw(objectIndex);
+            _penumbraAssignedOnce = true;
+            _penumbraWarned = false;
+            _log.Information("[SmartNpc] Penumbra 分组补挂成功（索引 {0}{1}）：{2}",
+                objectIndex, needRedraw ? "，已补 Redraw" : string.Empty, msg);
+        }
+        else if (!_penumbraWarned)
+        {
+            _penumbraWarned = true;   // 每秒会重试，提示只给一次
+            _log.Warning("[SmartNpc] Penumbra 分组补挂失败（索引 {0}）：{1}（每秒重试中）", objectIndex, msg);
         }
     }
 
@@ -760,8 +837,14 @@ public sealed unsafe class NpcController : IDisposable
         if (penumbraId != Guid.Empty && _penumbra is not null)
         {
             var (ok, msg) = _penumbra.AssignToObject(handle.ObjectIndex, penumbraId);
+            Core.PenumbraBridge.Trace(
+                $"召唤 索引={handle.ObjectIndex} 挂「{_config?.PenumbraCollectionName ?? penumbraId.ToString("N")}」({penumbraId:N}) → {(ok ? "成功" : "失败：" + msg)}");
             if (!ok)
                 _chat?.Print($"[SmartNpc] Penumbra 分组挂载失败：{msg}");
+            _penumbraAssignedOnce = ok;
+            _penumbraCheckTimer   = 0f;   // 召唤后下一帧就回读一次，确认 Penumbra 真的认了
+            _penumbraLastSig      = ok ? "ok" : string.Empty;
+            _penumbraWarned       = false;
         }
 
         // v0.18.51：把 Emote 表里的真实动作名灌给语义动作匹配器 ——
@@ -866,6 +949,11 @@ public sealed unsafe class NpcController : IDisposable
             // 再销毁 —— 否则 Penumbra 会留一条指向已销毁对象的指派。
             if ((_config?.PenumbraCollectionId ?? Guid.Empty) != Guid.Empty && _penumbra is not null)
                 _penumbra.ClearObject(handle.ObjectIndex);
+
+            _penumbraAssignedOnce = false;
+            _penumbraWarned       = false;
+            _penumbraLastSig      = string.Empty;
+            _penumbraCheckTimer   = 0f;
 
             NpcFactory.Despawn(handle);
             _log.Information("[SmartNpc] 已销毁 NPC。");
@@ -1449,6 +1537,18 @@ public sealed unsafe class NpcController : IDisposable
                 {
                     Core.NpcNaming.TraceRewrite(npcHandle.Address, "周期补写", wantedName, foundName);
                     Core.NpcNaming.WriteName(npcHandle.Address, wantedName);
+                }
+            }
+
+            // ── v0.18.69.28：Penumbra 分组核对（进游戏绑不上 / 半路掉 → 每秒自愈）──
+            if (_penumbra is not null && (_config?.PenumbraCollectionId ?? Guid.Empty) is var wantCollection
+                && wantCollection != Guid.Empty)
+            {
+                _penumbraCheckTimer -= _delta;
+                if (_penumbraCheckTimer <= 0f)
+                {
+                    _penumbraCheckTimer = PenumbraCheckSeconds;
+                    VerifyPenumbra(npcHandle.ObjectIndex, wantCollection);
                 }
             }
 

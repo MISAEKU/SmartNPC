@@ -104,9 +104,12 @@ if (Test-Path $distDir) {
 }
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-# Dalamud 从 dev location 加载插件只需要这两个文件。
+# Dalamud 从 dev location 加载插件需要的全部文件。
 # deps.json 不是必需的（它会试图解析 Dalamud 自身的程序集），所以不放进 dist。
-foreach ($name in @('SmartNpc.dll', 'SmartNpc.json')) {
+# v0.18.69.28：Penumbra.Api.dll / Luna.dll 必须随插件一起分发！
+# 它们以前是 Private=false 只当编译引用，运行期插件自己的 AssemblyLoadContext 找不到
+# Penumbra.Api, Version=1.7.2.4 → 启动即 FileNotFoundException → 分组功能整条不可用。
+foreach ($name in @('SmartNpc.dll', 'SmartNpc.json', 'Penumbra.Api.dll', 'Luna.dll')) {
     $source = Join-Path $outputDir $name
     if (-not (Test-Path $source)) { throw "产物缺失：$source" }
     Copy-Item $source $distDir -Force

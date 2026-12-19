@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Penumbra.Api.Enums;
@@ -185,6 +187,81 @@ public sealed class PenumbraBridge
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// v0.18.69.28：回读 Penumbra 侧对这个对象索引的**真实**指派（不缓存）。
+    ///
+    /// <para>Penumbra 文档原话：返回「该对象是否产出有效标识 / 该标识是否被指派了 collection /
+    /// 实际作用于它的 collection」。所以核对「挂没挂对」的判据是
+    /// <c>Valid &amp;&amp; Assigned &amp;&amp; Id == 想要的那个</c>。</para>
+    /// </summary>
+    public (bool Valid, bool Assigned, Guid Id, string Name) GetAssignment(int objectIndex)
+    {
+        try
+        {
+            var (valid, assigned, current) = _getForObject.Invoke(objectIndex);
+            return (valid, assigned, current.Item1, current.Item2);
+        }
+        catch (Exception ex)
+        {
+            LastError = $"Penumbra IPC 不可用：{ex.GetBaseException().Message}";
+            return (false, false, Guid.Empty, string.Empty);
+        }
+    }
+
+    /// <summary>v0.18.69.28：她此刻在 Penumbra 里是否确实挂着 <paramref name="wanted"/>。</summary>
+    public bool IsAssignedTo(int objectIndex, Guid wanted)
+    {
+        var (valid, assigned, id, _) = GetAssignment(objectIndex);
+        return valid && assigned && id == wanted;
+    }
+
+    // ══════════════════════════════════════════════════════════════════
+    //  v0.18.69.28 —— 指派核对追踪（append-only，`penumbra-watch.txt`，上限 200 行）
+    //
+    //  用来回答"进游戏后到底挂上了没有、什么时候补挂的"：
+    //  每行 = 时间 + 索引 + 想要 + 当时读回 + 补挂结果。
+    //  平时只写状态**变化**（签名去重），不会因为每秒检查把文件刷满。
+    // ══════════════════════════════════════════════════════════════════
+
+    private const int TraceLimit = 200;
+
+    private static int _traceLines;
+    private static readonly string WatchPath = BuildWatchPath();
+
+    private static string BuildWatchPath()
+    {
+        try
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "XIVLauncherCN", "pluginConfigs", "SmartNpc", "penumbra-watch.txt");
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>记一行 Penumbra 指派现场（带行数上限；失败静默）。</summary>
+    public static void Trace(string line)
+    {
+        if (_traceLines >= TraceLimit || string.IsNullOrEmpty(WatchPath))
+            return;
+
+        _traceLines++;
+
+        try
+        {
+            File.AppendAllText(WatchPath,
+                DateTime.Now.ToString("HH:mm:ss.fff") + "  " + line + Environment.NewLine,
+                new UTF8Encoding(false));
+        }
+        catch
+        {
+            // 取证/追踪失败绝不影响指派本身
         }
     }
 
