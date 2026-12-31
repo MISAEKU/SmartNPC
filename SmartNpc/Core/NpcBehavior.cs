@@ -1,5 +1,7 @@
 using System;
 using System.Numerics;
+using PirtenHandoff;
+using PirtenHandoff.Contracts;
 using Dalamud.Plugin.Services;
 
 namespace SmartNpc.Core;
@@ -21,11 +23,8 @@ namespace SmartNpc.Core;
 /// 走过去，在那儿待一会儿，再挑下一个。这才是"有自主意识"的全部来源 ——
 /// 不是加了新动画，而是<b>目标不再每帧被重置</b>。
 ///
-/// ── 硬约束：选点只依赖玩家 ──
-/// 选点用的基准是<b>玩家位置 + 玩家朝向</b>，绝不掺入 NPC 自己的状态。
-/// 掺进去就形成正反馈环 → 绕圈。这条在 <see cref="NpcMotion"/> 里踩过一次。
-/// 注意"不掺入自己"指的是<b>不把她的位置/朝向当基准</b>；
-/// 而选点之后她<b>认准那个世界坐标</b>走到底，这正是我们要的。
+/// 跟随站位只由玩家决定。游荡在出发时用一次自己的位置估算步数，
+/// 随后锁定落点，不用每帧变化的位置推算下一个目标。
 /// </summary>
 public sealed unsafe class NpcBehavior(IPluginLog log)
 {
@@ -67,10 +66,16 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
     /// <summary>玩家当前是否在采集 / 制作（制作里她不该凑过来）。</summary>
     public bool PlayerIsCrafting { get; set; }
 
-    /// <summary>
-    /// 她到位进入待机后，玩家离开超过这个距离就重新跟随（米，v0.17.6 面板可调）。
-    /// 语义按用户定义：看<b>玩家离她多远</b>，不是看玩家速度。
-    /// </summary>
+    private readonly PlayerTrail _trail = new();
+    private readonly GaitLatch _followGait = new();
+    private Vector2? _formation;
+    private float _lastFollowRadius;
+    private bool _canSettle = true;
+    private float _actorSpeed;
+    private float _playerGap, _idleNearestGap;
+    private Vector3 _pace;
+
+    /// <summary>到位后重新跟随的间距。横移与折返还会参考玩家离开站定点的距离。</summary>
     public float FollowAgainDistance { get; set; } = 4.5f;
 
     /// <summary>
@@ -90,6 +95,11 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
 
     /// <summary>近到这个距离以内算"到位"（米）。</summary>
     public float ArriveDistance { get; set; } = 2.4f;
+    public float VerticalArriveDistance { get; set; } = Configuration.DefaultVerticalArriveDistance;
+    public float SecondaryArriveDistance { get; set; }
+
+    // 到位按站位误差计算。重新跟随阈值只影响离开，不得截断到位滑块的上半段。
+    internal static float StopTolerance(float arrive) => Math.Clamp(arrive, .5f, 8f) * .08f;
 
     /// <summary>超过这个距离说明跟丢了，直接追并取消当前目标（米）。</summary>
     public float StrayDistance { get; set; } = 13f;
@@ -104,11 +114,14 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
     public float IdleGestureMin { get; set; } = 6f;
     public float IdleGestureMax { get; set; } = 15f;
 
-    /// <summary>待机多久之后她会动一动（秒）。</summary>
+    /// <summary>空闲徘徊或环顾的最短等待（秒），实际间隔还会随机延长。</summary>
     public float LookAroundAfter { get; set; } = 20f;
 
     /// <summary>环顾持续多久（秒）。</summary>
     public float LookAroundDuration { get; set; } = 3.5f;
+
+    /// <summary>待机到点后选择自主游荡的概率。剩余概率用于原地环顾。</summary>
+    public float RoamAfterIdleChance { get; set; } = 0.65f;
 
     /// <summary>玩家静止这么久之后，她会过来搭话（秒）。0 = 不主动搭话。</summary>
     public float ChatTriggerIdle { get; set; } = 45f;
@@ -122,47 +135,81 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
     /// <summary>玩家移动的判定阈值（米），小于它算"没动"。</summary>
     public float StillRadius { get; set; } = 0.12f;
 
+    /// <summary>人格 → 跟随距离的倍率（不是覆盖，用户设定的距离是基准）。</summary>
+    internal static float FollowDistanceFor(NpcBrain.Persona persona, float configured)
+        => persona switch
+        {
+            NpcBrain.Persona.安静 => configured * 1.6f,
+            NpcBrain.Persona.弱气 => configured * 1.3f,   // v0.18.50：学者 → 弱气（怕贴太近，但比你以为的近）
+            NpcBrain.Persona.元气 => configured * 0.75f,
+            _                      => configured,
+        };
+
+    public bool AvoidPlayer { get; set; } = true;
+
+    // X 向右，Y 向后。面板和目标生成共用同一套最小间距规则。
+    internal static Vector2 FormationOffset(float side, float behind, bool avoidPlayer)
+    {
+        const float clearance = .9f;
+        var offset = new Vector2(side, behind);
+        var lengthSquared = offset.LengthSquared();
+        if (!avoidPlayer || lengthSquared >= clearance * clearance) return offset;
+        return lengthSquared < 1e-6f ? new Vector2(0, clearance) : Vector2.Normalize(offset) * clearance;
+    }
+
     /// <summary>常态跟随时站多远（米，相对玩家身后）。</summary>
     public float FollowBehind { get; set; } = 1.8f;
 
     /// <summary>常态跟随时的侧移（米）。</summary>
     public float FollowSide { get; set; } = 0.8f;
 
+    /// <summary>普通跟随可保留的水平偏移。由主面板或副槽下发，0 使用原到位容差。</summary>
+    public float FollowRadius { get; set; }
+
     // ── 运行时状态 ──
     private float   _stateFor;
     private float   _nextGesture;
     private float   _playerStillFor;
-    private Vector3 _lastPlayerPos;
+    private const float SettleDelay = .18f;
+    private bool _secondarySettled;
+    private bool PlayerStill => _playerStillFor >= SettleDelay && _pace.LengthSquared() < .04f;
+    private Vector3 _lastPlayerPos, _idlePlayerPos;
     private bool    _hasLastPlayerPos;
-    private Vector3 _roamTarget;
-    private bool    _hasRoamTarget;
-    private float   _roamCooldown;
-    private Vector3 _anchorPlayerPos;
-    private bool    _hasAnchor;
+    private Random _random = Random.Shared;
+    internal const float IdleWaitVariation = .6f;
+    private const float RoamTimeout = 20f;
+    private float _idleFor, _idleWait;
+    private bool _chatted, _restingAway;
+    private Vector3 _roamTarget, _home;
+    private enum RoamPhase { Choose, Outbound, Pause, Returning }
+    private RoamPhase _roamPhase;
+    private float _returnAfter;
+    private const float RoamStop = .12f;
 
     /// <summary>本帧选定的目标（诊断用）。</summary>
     public Vector3 CurrentTarget { get; private set; }
 
     /// <summary>换区后复位，并清掉游荡目标（那个坐标在新地图毫无意义）。</summary>
-    public void NotifyZoneChanged()
-    {
-        _hasLastPlayerPos = false;
-        _hasRoamTarget    = false;
-        _hasAnchor        = false;
-        _playerStillFor   = 0f;
-        _roamCooldown     = 0f;
-        Enter(Behaviour.跟随);
-    }
+    public void NotifyZoneChanged() => Reset();
 
     public void Reset()
     {
-        _hasLastPlayerPos = false;
-        _hasRoamTarget    = false;
-        _hasAnchor        = false;
-        _playerStillFor   = 0f;
-        _stateFor         = 0f;
-        _roamCooldown     = 0f;
+        _followGait.Reset();
+        _formation = null;
+        _trail.Reset();
+        _canSettle = true;
+        _pace = default;
+        _hasLastPlayerPos = _chatted = _restingAway = false;
+        _secondarySettled = false;
+        _playerStillFor = _stateFor = StateElapsed = 0;
         Enter(Behaviour.跟随);
+    }
+
+    internal void SettleSecondary(Vector3 here)
+    {
+        _secondarySettled = true;
+        CurrentTarget = here;
+        Enter(Behaviour.待机);
     }
 
     private void Enter(Behaviour next)
@@ -170,12 +217,21 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
         if (Current == next)
             return;
 
+        if (next == Behaviour.待机 && Current != Behaviour.观望)
+            _idleNearestGap = _playerGap;
         Current = next;
-        _stateFor = 0f;
-
-        // 目标不该跨状态存活。留在游荡里的坐标对"待机"是没有意义的。
-        if (next != Behaviour.游荡)
-            _hasRoamTarget = false;
+        if (next != Behaviour.跟随) _followGait.Reset();
+        _stateFor = StateElapsed = _idleFor = 0f;
+        _roamPhase = RoamPhase.Choose;
+        _returnAfter = 0;
+        if (next == Behaviour.待机)
+        {
+            _idlePlayerPos = _lastPlayerPos;
+            // 每次站定只抽一次，帧率不会影响本轮等待时间。
+            _idleWait = LookAroundAfter * (1 + IdleWaitVariation * _random.NextSingle());
+        }
+        if (next is Behaviour.跟随 or Behaviour.搭话 or Behaviour.警戒)
+            _restingAway = false;
 
         // 换到需要"站着不动"的状态时立刻给一个随机延时，
         // 否则会出现"刚站定就弹动作"的突兀感。
@@ -191,16 +247,31 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
     /// <summary>
     /// 状态机推进。<paramref name="playerDistance"/> 是她到玩家的水平距离。
     /// </summary>
-    public Behaviour Update(float playerDistance, float deltaTime)
+    public Behaviour Update(float playerDistance, float deltaTime, float actorSpeed = 0, Vector3 pace = default, bool canRoam = true)
     {
+        _actorSpeed = actorSpeed;
+        _playerGap = playerDistance;
+        _canSettle = canRoam;
+        _pace = pace;
+        // 折返的瞬间速度会过零，且短时间位移小于 StillRadius。要求速度连续低于
+        // 阈值，避免只慢一帧就切到待机，随后必须拉到重新跟随距离才能再动。
+        if (_pace.LengthSquared() >= .04f) _playerStillFor = 0;
+        var formation = FormationOffset(FollowSide, FollowBehind, AvoidPlayer);
+        var tightened = FollowRadius < _lastFollowRadius && !_restingAway
+            && Current is Behaviour.待机 or Behaviour.观望;
+        if (_formation.HasValue && (_formation.Value != formation || tightened))
+            Enter(Behaviour.跟随);
+        _formation = formation;
+        _lastFollowRadius = FollowRadius;
         var delta = Math.Clamp(deltaTime, 0f, 0.25f);
         _stateFor += delta;
         StateElapsed = _stateFor;
-        _roamCooldown = Math.Max(0f, _roamCooldown - delta);
+        var still = PlayerStill;
+        if (!still) _restingAway = false;
 
         if (!Enabled)
         {
-            Current = Behaviour.跟随;
+            Enter(Behaviour.跟随);
             return Current;
         }
 
@@ -218,70 +289,56 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
             return Current;
         }
 
-        // ── 3. 搭话时机：玩家站很久不动 ──
-        if (ChatTriggerIdle > 0f && _playerStillFor > ChatTriggerIdle
-                                 && playerDistance > ChatDistance + 0.6f
-                                 && Current is not (Behaviour.搭话 or Behaviour.警戒))
-        {
-            Enter(Behaviour.搭话);
-        }
-
-        // ── 4. 搭话够了就走开 ──
-        if (Current == Behaviour.搭话 && _stateFor > ChatDuration)
+        if (Current == Behaviour.警戒)
             Enter(Behaviour.跟随);
 
-        // ── 5. 跟随 / 搭话 / 警戒：到位就转入自主活动 ──
-        if (Current is Behaviour.跟随 or Behaviour.搭话 or Behaviour.警戒)
+        // 自己走出重新跟随半径不代表玩家离开。玩家起步、拉远或改变队形仍然优先。
+        if (Current == Behaviour.游荡 && (!still || !canRoam))
+            Enter(playerDistance > FollowAgainDistance ? Behaviour.跟随 : Behaviour.待机);
+        if ((Current is Behaviour.待机 or Behaviour.观望) && !_restingAway)
         {
-            if (playerDistance <= ArriveDistance)
-                Enter(Behaviour.待机);
-        }
-
-        // ── 5b. 玩家走开了：立刻回到跟随 ──
-        //
-        // ⚠️ 没有这条就是"她愣在原地不跟着我"：
-        // 到位 → 进入待机；而待机要待满 LookAroundAfter（20 秒）才会换状态，
-        // 换到的还是"游荡"（围着旧锚点自己走），不是跟随。
-        // 于是你走了 5 米，她能在原地站上二十秒。
-        // 迟滞距离比 ArriveDistance 大，避免在边界上一步一停地抖。
-        // ── 5b. 玩家走开了：回到跟随 ──
-        //
-        // ⚠️ v0.17.6 语义修正（用户定义）：跟随触发只看<b>距离</b> ——
-        // "玩家离开她超过一定距离就跟随"，这个距离面板可调（FollowAgainDistance）。
-        // v0.17.5 用玩家速度判定是理解错了，已删。
-        if (Current is Behaviour.待机 or Behaviour.观望 or Behaviour.游荡
-            && playerDistance > FollowAgainDistance)
-        {
-            Enter(Behaviour.跟随);
-            return Current;
-        }
-
-        // ── 6. 待机：待够久就动一动 ──
-        //
-        // 这里是"自主"的关键分叉。旧版一直停在跟随状态（原地不动，只是站位公式变一变），
-        // 所以看起来是根柱子。现在她会在附近<b>自己挑一个点</b>走过去。
-        if (Current == Behaviour.待机 && _stateFor > LookAroundAfter)
-        {
-            // 玩家也没动 → 先张望一下（比较克制）；
-            // 玩家在动 → 换个地方站过去（更有"她在看着你"的意味）。
-            Enter(_playerStillFor > LookAroundAfter ? Behaviour.观望 : Behaviour.游荡);
-        }
-
-        // ── 7. 观望：环顾完了回到待机 ──
-        if (Current == Behaviour.观望 && _stateFor > LookAroundDuration)
-        {
-            _roamCooldown = 0.8f;      // 别一转身就立刻游荡出去
-            Enter(Behaviour.待机);
-        }
-
-        // ── 8. 游荡：目标没了 / 玩家跑远了 → 收尾 ──
-        if (Current == Behaviour.游荡)
-        {
-            if (!_hasRoamTarget)
-                Enter(Behaviour.待机);
-            else if (playerDistance > RoamRange + StrayDistance * 0.5f)
+            // 走近不算离开。玩家每次靠得更近，就从这里重新计算横移和折返。
+            // 宽队形可能原本就在重新跟随半径外，两次坐标采样之间也应保持原地。
+            if (playerDistance < _idleNearestGap - .025f)
+            {
+                _idleNearestGap = playerDistance;
+                _idlePlayerPos = _lastPlayerPos;
+            }
+            // 玩家横切、绕圈时到 NPC 的半径可能始终不变。把站定时玩家位置也作为
+            // 参考点。贴近后按实际间距留出等待余量，避免宽队形下稍挪一步就追。
+            var departure = MathF.Max(.45f, FollowAgainDistance - MathF.Min(formation.Length(), _idleNearestGap));
+            var leftSpot = !still && _hasLastPlayerPos
+                && Flat(_lastPlayerPos - _idlePlayerPos).LengthSquared() > departure * departure;
+            // 宽松站位的外沿可能已经超过重新跟随距离。玩家没动时不要反复重进跟随。
+            var settledGap = FollowRadius > 0
+                ? formation.Length() + FollowRadius + .05f
+                : formation.Length() + .4f;
+            if (leftSpot || playerDistance > FollowAgainDistance && playerDistance > _idleNearestGap + .05f
+                && (!still || playerDistance > settledGap))
                 Enter(Behaviour.跟随);
         }
+
+        if (Current == Behaviour.搭话)
+        {
+            if (!still || _stateFor > ChatDuration) Enter(Behaviour.跟随);
+            else if (playerDistance <= Math.Min(ArriveDistance, FollowAgainDistance)) Enter(Behaviour.待机);
+        }
+        else if (Current == Behaviour.待机)
+        {
+            _idleFor = canRoam && still && actorSpeed < .35f ? _idleFor + delta : 0;
+            // 搭话只在一次连续静止中触发一次，不能抢走游荡落点或在归位途中反复触发。
+            if (!_chatted && !_restingAway && ChatTriggerIdle > 0 && _playerStillFor > ChatTriggerIdle
+                && _idleFor > 1 && playerDistance > ChatDistance + .6f)
+            {
+                _chatted = true;
+                Enter(Behaviour.搭话);
+            }
+            else if (_idleFor >= _idleWait)
+                Enter(_random.NextSingle() < Math.Clamp(RoamAfterIdleChance, 0f, 1f)
+                    ? Behaviour.游荡 : Behaviour.观望);
+        }
+        else if (Current == Behaviour.观望 && _stateFor > LookAroundDuration)
+            Enter(Behaviour.待机);
 
         return Current;
     }
@@ -292,49 +349,102 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
     /// ⚠️ 必须在 <see cref="Update"/> 之后调用。<b>返回值是"世界坐标"</b>，
     /// 不是相对玩家的偏移 —— 这是"她能自己走去某个地方"的前提。
     /// </summary>
-    public MoveGoal Goal(Vector3 selfPosition, Vector3 playerPosition, float playerRotation, float playerDistance)
+    public MoveGoal Goal(Vector3 selfPosition, Vector3 playerPosition, float playerRotation, float playerDistance,
+        NpcMotion? navigation = null)
     {
-        // 锚点：玩家移动超过一定距离就重设，让"游荡"跟着玩家走而不是留在原地。
-        if (!_hasAnchor)
-        {
-            _anchorPlayerPos = playerPosition;
-            _hasAnchor = true;
-        }
-        else if (Flat(playerPosition - _anchorPlayerPos).Length() > 3.5f)
-        {
-            _anchorPlayerPos = playerPosition;
-            _hasRoamTarget   = false;   // 旧目标已不在合理范围，重新挑
-        }
-
         var forward = new Vector3(MathF.Sin(playerRotation), 0f, MathF.Cos(playerRotation));
         var right   = new Vector3(forward.Z, 0f, -forward.X);
+
+        if (!_canSettle || navigation is { FollowEnabled: false }) _trail.Reset();
+        var relocated = _trail.Sample(playerPosition, forward, _pace);
+
+        // 球内仍要正常尝试跟随。只有运动层确认连续受阻满 3 秒后才保持原地待机。
+        var inRange = SecondaryArriveDistance > 0 && _canSettle && navigation is { CanStopFollowing: true }
+            && Vector3.DistanceSquared(selfPosition, playerPosition) <= SecondaryArriveDistance * SecondaryArriveDistance;
+        if (_secondarySettled)
+        {
+            if (Current is Behaviour.跟随 or Behaviour.待机 or Behaviour.观望)
+            {
+                if (inRange)
+                {
+                    if (Current == Behaviour.跟随) Enter(Behaviour.待机);
+                    CurrentTarget = selfPosition;
+                    return new MoveGoal(selfPosition, Gait.站立, playerPosition.Y) { SecondaryArrival = true };
+                }
+                Enter(Behaviour.跟随);
+            }
+            _secondarySettled = false;
+        }
+
+        // 玩家可能只上了一层楼，水平间距和站位都没有变。收紧滑块也应当立即生效。
+        var level = MathF.Abs(selfPosition.Y - playerPosition.Y) <= VerticalArriveDistance;
+        if (!level && Current is Behaviour.待机 or Behaviour.观望)
+            Enter(Behaviour.跟随);
+        // 位置突变可能没有测速值，且仍在重新跟随距离内。只在新站位范围外唤醒待机。
+        if (relocated && Current is Behaviour.待机 or Behaviour.观望)
+        {
+            var (target, _, _) = _trail.Follow(playerPosition, FormationOffset(FollowSide, FollowBehind, AvoidPlayer), AvoidPlayer);
+            var tolerance = FollowRadius > 0 ? FollowRadius : StopTolerance(ArriveDistance);
+            if (Flat(target - selfPosition).LengthSquared() > tolerance * tolerance)
+                Enter(Behaviour.跟随);
+        }
 
         switch (Current)
         {
             // 警戒：贴紧玩家。只用玩家当基准 → 反馈环仍然是断的。
             case Behaviour.警戒:
                 CurrentTarget = playerPosition - forward * 0.9f + right * 0.45f;
-                return new MoveGoal(CurrentTarget, Gait.行走, playerPosition.Y, 1.0f, 0.5f);
+                return new MoveGoal(CurrentTarget, Gait.行走, playerPosition.Y, 1.0f, 0.15f, _pace)
+                    { VerticalArriveDistance = VerticalArriveDistance };
 
             // 搭话：走到你正前方，正对着你。
             case Behaviour.搭话:
                 CurrentTarget = playerPosition + forward * ChatDistance * 0.4f - right * 0.4f;
-                return new MoveGoal(CurrentTarget, Gait.行走, playerPosition.Y, 1.0f, 0.35f);
+                return new MoveGoal(CurrentTarget, Gait.行走, playerPosition.Y, 1.0f, 0.35f)
+                    { VerticalArriveDistance = VerticalArriveDistance };
 
-            // 游荡：走向<b>她在前面选好的世界坐标</b>。
             case Behaviour.游荡:
-                if (!_hasRoamTarget)
-                    PickRoamTarget(playerPosition, forward, right);
-
-                if (!_hasRoamTarget)
+                if (_roamPhase == RoamPhase.Choose)
                 {
-                    // 冷却期内选不出点 → 老实站着，别原地抖动。
-                    CurrentTarget = selfPosition;
-                    return new MoveGoal(CurrentTarget, Gait.站立, playerPosition.Y, 1f, 0.3f);
+                    if (!PickRoamTarget(selfPosition, playerPosition))
+                    {
+                        Enter(Behaviour.待机);
+                        goto case Behaviour.待机;
+                    }
+                    var offset = FormationOffset(FollowSide, FollowBehind, AvoidPlayer);
+                    _home = playerPosition + right * offset.X - forward * offset.Y;
+                    _roamPhase = RoamPhase.Outbound;
                 }
-
-                CurrentTarget = _roamTarget;
-                return new MoveGoal(CurrentTarget, Gait.行走, _roamTarget.Y, 1.2f, 0.45f);
+                if (_stateFor >= RoamTimeout)
+                {
+                    // 随机散步遇到死路时留在脚下，不为随机目标强制脱困。
+                    _restingAway = true;
+                    Enter(Behaviour.待机);
+                    goto case Behaviour.待机;
+                }
+                if (_roamPhase == RoamPhase.Pause)
+                {
+                    if (_stateFor < _returnAfter) goto case Behaviour.待机;
+                    _roamPhase = RoamPhase.Returning;
+                    _roamTarget = _home;
+                }
+                if (Flat(selfPosition - _roamTarget).Length() > RoamStop + .015f)
+                {
+                    CurrentTarget = _roamTarget;
+                    return new MoveGoal(CurrentTarget, Gait.行走, _roamTarget.Y, 1f, RoamStop) { IsRoam = true };
+                }
+                if (_roamPhase == RoamPhase.Outbound && _random.Next(2) == 0)
+                {
+                    // 到达时只选择一次，停一会儿再折返。
+                    _roamPhase = RoamPhase.Pause;
+                    _returnAfter = _stateFor + 2 + 4 * _random.NextSingle();
+                }
+                else
+                {
+                    _restingAway = _roamPhase == RoamPhase.Outbound;
+                    Enter(Behaviour.待机);
+                }
+                goto case Behaviour.待机;
 
             // 观望 / 待机：站着不动。目标点设成自己当前位置。
             case Behaviour.观望:
@@ -345,52 +455,64 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
             // 跟随：唯一的"活"目标 —— 距离大就跑。
             default:
             {
-                var spot = playerPosition - forward * FollowBehind + right * FollowSide;
-
-                // ⚠️ 迟滞：7.5m 起跑、回到 4m 才降回走。
-                // 单一阈值会在边界反复横跳（"跑两步→走两步→又跑"），看起来很蠢。
-                var gait = playerDistance > RunDistance ? Gait.奔跑 : Gait.行走;
-
-                CurrentTarget = spot;
-                // ⚠️ StopRadius 绝不能用 ArriveDistance(2.6m)：它比 FollowBehind(1.8m) 还大，
-                // 于是不管站位参数怎么调，新落点永远落在"已到位"判定圈内 → 她一步都不挪，
-                // 站位滑条完全无效（用户实测反馈）。
-                // 站位是精确落点，用小半径：差半米她就会走过去补位。
-                return new MoveGoal(spot, gait, playerPosition.Y, 1.4f, 0.5f);
+                var formation = FormationOffset(FollowSide, FollowBehind, AvoidPlayer);
+                var (point, course, pace) = _trail.Follow(playerPosition, formation, AvoidPlayer);
+                var offset = point - playerPosition;
+                CurrentTarget = point;
+                var still = PlayerStill;
+                if (navigation != null)
+                    CurrentTarget = navigation.ResolveFormation(playerPosition, course, CurrentTarget, !still);
+                var error = Flat(CurrentTarget - selfPosition).Length();
+                var loose = FollowRadius > 0;
+                var radius = loose ? FollowRadius : StopTolerance(ArriveDistance);
+                // 暂停、冻结和外部接管期间未检查可达性，恢复后再决定是否站稳。
+                var ready = !loose || _canSettle && navigation is not { Paused: true } and not { IsJumping: true };
+                // 到位前只检查最后一段。隔墙或紧贴玩家时，继续走原来的避障和让行流程。
+                if (loose && AvoidPlayer && playerDistance < .849f)
+                    radius = MathF.Min(radius, .02f);
+                else if (loose && ready && error <= radius + .001f && _pace.LengthSquared() <= .04f
+                    && navigation != null && !navigation.CanSettleAtOffset(selfPosition, CurrentTarget))
+                    radius = MathF.Min(radius, StopTolerance(ArriveDistance));
+                if (Enabled && level && ready && still && _actorSpeed < .35f && error <= radius + (loose ? .001f : .025f))
+                {
+                    Enter(Behaviour.待机);
+                    return new MoveGoal(selfPosition, Gait.站立, playerPosition.Y);
+                }
+                // 宽队形本身可能比降档距离更远。给站位容差和一帧玩家步行留量，
+                // 仅在原阈值到不了时抬高降档线，保留至少 0.8 米的走跑迟滞。
+                var walk = MathF.Max(WalkDistance, offset.Length() + radius + .25f);
+                var run = MathF.Max(RunDistance, walk + .8f);
+                var gait = _followGait.ByDistance(playerDistance, run, walk) == NpcGait.Run
+                    ? Gait.奔跑 : Gait.行走;
+                return new MoveGoal(CurrentTarget, gait, playerPosition.Y, 1.4f, radius, still ? default : pace * _pace.Length())
+                    { FollowRadius = this.FollowRadius, PlayerVelocity = _pace, VerticalArriveDistance = VerticalArriveDistance,
+                      InSecondaryRange = inRange };
             }
         }
     }
 
-    /// <summary>
-    /// 在玩家附近挑一个"想过去看看"的点。
-    ///
-    /// 分布是有讲究的，不是纯随机：
-    ///   · 角度<b>偏向玩家正前方</b>（±60°）—— 她会走到你看得见的地方。
-    ///     跑到你背后就等于消失了，那不叫随从；
-    ///   · 距离在 [RoamMin, RoamRange] 之间，指数 0.65 偏向近距离；
-    ///   · <b>不掺入她自己的位置</b>（见类注释的硬约束）。
-    /// </summary>
-    private void PickRoamTarget(Vector3 playerPosition, Vector3 forward, Vector3 right)
+    // 按人形步幅估算 2～7 步，步数与方向一同抽取。只在出发时采样一次，
+    // 同时检查相对玩家的活动范围和直线路径，避免横穿玩家或被追赶阈值打断。
+    private bool PickRoamTarget(Vector3 self, Vector3 player)
     {
-        if (_roamCooldown > 0f)
-            return;
-
-        // ±60°，再三次方把分布压向中心 → 大多数时候走"稍微偏一点"，
-        // 偶尔来一个大幅度的绕到侧面。纯均匀分布会让她一半时间走到玩家斜后方，
-        // 看着像迷路了。
-        var angle = (Random.Shared.NextSingle() * 2f - 1f) * MathF.PI / 3f;
-        angle *= angle * angle;
-
-        var radius = RoamMin + (RoamRange - RoamMin) * MathF.Pow(Random.Shared.NextSingle(), 0.65f);
-
-        var dir = forward * MathF.Cos(angle) + right * MathF.Sin(angle);
-
-        _roamTarget  = _anchorPlayerPos + dir * radius;
-        _roamTarget.Y = playerPosition.Y;   // 高度用玩家的，坡道上才不会挖进地里
-
-        _hasRoamTarget = true;
-        log.Debug("[SmartNpc] 游荡目标 → {0:0.0},{1:0.0}（距锚点 {2:0.0} 米，偏移 {3:0}°）",
-                  _roamTarget.X, _roamTarget.Z, radius, angle * 180f / MathF.PI);
+        var from = Flat(self - player);
+        var max = MathF.Min(RoamRange, StrayDistance - .2f);
+        for (int i = 0; i < 24; i++)
+        {
+            var steps = _random.Next(2, 8);
+            var yaw = _random.NextSingle() * MathF.Tau;
+            var direction = new Vector3(MathF.Sin(yaw), 0, MathF.Cos(yaw));
+            var distance = steps * .6f + RoamStop;
+            var offset = from + direction * distance;
+            var radius = offset.Length();
+            if (radius < RoamMin || radius > max) continue;
+            var nearest = from + direction * Math.Clamp(-Vector3.Dot(from, direction), 0, distance);
+            if (AvoidPlayer && nearest.LengthSquared() < MathF.Min(.9f * .9f, from.LengthSquared())) continue;
+            _roamTarget = player + offset;
+            log.Debug("[SmartNpc] 游荡约 {0} 步，目标 {1:0.0},{2:0.0}", steps, _roamTarget.X, _roamTarget.Z);
+            return true;
+        }
+        return false;
     }
 
     // ── 每帧被调用的小接口 ────────────────────────────────────────
@@ -437,6 +559,7 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
         {
             _lastPlayerPos  = playerPosition;
             _playerStillFor = 0f;
+            _chatted = false;
             return;
         }
 

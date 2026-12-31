@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Dalamud.Game.ClientState.Conditions;
+using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Control;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 
@@ -408,6 +410,22 @@ internal static unsafe class NpcTargetable
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
 
+    internal static bool CombatBlocked(Configuration? config, ICondition? condition)
+        => config?.TargetableInCombat == false && condition?[ConditionFlag.InCombat] == true;
+
+    // 目标位只阻止新选择。进战前已选中的主目标或软目标也要释放。
+    // 自建对象可能共用无效 EntityId，必须精确比对地址，保留敌人和队友目标。
+    internal static void ReleaseSelection(ITargetManager? targets, nint address)
+    {
+        if (targets == null || address == 0) return;
+        try
+        {
+            if (targets.SoftTarget?.Address == address) targets.SoftTarget = null;
+            if (targets.Target?.Address == address) targets.Target = null;
+        }
+        catch (Exception ex) { LastError = ex.Message; }
+    }
+
     private const int VkLButton = 0x01;
 
     private static bool _mouseDown;
@@ -432,7 +450,8 @@ internal static unsafe class NpcTargetable
     {
         if (npcs is null || count <= 0)
         {
-            _mouseDown = false;
+            // 没有候选时不查询系统。恢复后先等到松开，避免把战斗中的长按误判为一次点击。
+            _mouseDown = true;
             return;
         }
 
@@ -531,13 +550,13 @@ internal static unsafe class NpcTargetable
     }
 
     /// <summary>
-    /// 无条件把硬目标设成她（面板「立刻选中她」按钮）。
+    /// 面板手动选中。控制器已校验战斗状态和对象表。
     /// 它同时也是**最直接的探针**：如果连这个都设不上，说明问题在更底层，
     /// 而不是"点击那条路的闸门"。返回一行人话结果供面板显示。
     /// </summary>
     public static string SelectNow(GameObject* npc)
     {
-        if (npc == null)
+        if (npc == null || !IsLiveObject(npc))
             return "她不在场";
 
         try

@@ -6,6 +6,8 @@ using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 
 namespace SmartNpc.Core;
 
+internal sealed class CollisionUnavailableException(string message) : Exception(message);
+
 /// <summary>
 /// 场景碰撞检测（v0.18.0）。
 ///
@@ -67,6 +69,9 @@ internal static unsafe class NpcAvoidance
 
     /// <summary>射线参数（native 必须解引用 4 元素数组，传 null 直接崩）。</summary>
     private static readonly int[] FlagsGame = [0x4000, 0, 0x4000, 0];
+    // 材质掩码和比较值各占 64 位。比较值为零时，命中掩码中的任一位即可。
+    // 只查 0x4000 会穿过只有角色碰撞 (0x2000) 的桌面、床和庭具。
+    private static readonly int[] FlagsSolid = [NpcGround.Pointer | NpcGround.Body, 0, 0, 0];
 
     /// <summary>硬碰撞扫描（SweepStep）的取样高度：小腿 / 腰。</summary>
     private static readonly float[] SweepHeights = [0.35f, 0.70f];
@@ -120,7 +125,7 @@ internal static unsafe class NpcAvoidance
             var nearGround = NpcGround.Resolve(
                 from.X + unit.X * NearSampleDistance,
                 from.Z + unit.Z * NearSampleDistance,
-                from.Y, anchorToTarget: true);
+                from.Y);
 
             var worstReal = 0;        // 三个横向位置里，被「真障碍」挡得最厉害的那个
             var worstBase = false;    // 它脚下那档（贴地档）也真被挡住了吗
@@ -145,7 +150,7 @@ internal static unsafe class NpcAvoidance
                     // 的东西（隐形边界 / 几何背面 / 废弃碰撞体）—— 于是空地上也会判出
                     // "被挡"，她就在什么都没有的地方硬停。mask=1 = 玩家走不过去的地方
                     // 她才算被挡，与"不穿墙"红线完全一致（玩家能走她就能走）。
-                    var hit = Cast(bg, origin, unit, ProbeDistance, 1, FlagsGame, out var h1)
+                    var hit = CastMovement(bg, origin, unit, ProbeDistance, out var h1)
                            && h1.Distance > 0.02f && h1.Distance < ContactDistance;
 
                     if (!hit)
@@ -210,7 +215,7 @@ internal static unsafe class NpcAvoidance
             var bg = Framework.Instance()->BGCollisionModule;
             if (bg is null)
                 return false;
-            return Cast(bg, origin, dir, dist, mask, FlagsGame, out hit);
+            return Cast(bg, origin, dir, dist, mask, out hit);
         }
         catch
         {
@@ -251,7 +256,7 @@ internal static unsafe class NpcAvoidance
                     foreach (var h in SweepHeights)
                     {
                         var origin = new Vector3(from.X, from.Y + h, from.Z);
-                        if (Cast(bg, origin, dir, reach, 1, FlagsGame, out var hit)
+                        if (CastMovement(bg, origin, dir, reach, out var hit)
                             && hit.Distance > 0.02f && hit.Distance < best)
                             best = hit.Distance;
                     }
@@ -363,7 +368,7 @@ internal static unsafe class NpcAvoidance
                     var origin = new Vector3(baseX, from.Y + h, baseZ);
 
                     // ⚠️ 同 Probe：只用 layerMask=1，别让幻影碰撞把瞬移落点推得离墙老远。
-                    if (Cast(bg, origin, unit, dist, 1, FlagsGame, out var h1)
+                    if (CastMovement(bg, origin, unit, dist, out var h1)
                         && h1.Distance > 0.02f && h1.Distance < best)
                         best = h1.Distance;
                 }
@@ -400,9 +405,10 @@ internal static unsafe class NpcAvoidance
         {
             var origin = new Vector3(baseX, from.Y + SampleHeights[i], baseZ);
 
-            if (Cast(bg, origin, unit, ProbeDistance, 1, FlagsGame, out var h1) && h1.Distance > 0.02f)
+            if (CastMovement(bg, origin, unit, ProbeDistance, out var h1) && h1.Distance > 0.02f)
                 result[i] = h1.Distance;
-            else if (Cast(bg, origin, unit, ProbeDistance, -1, FlagsGame, out var h2) && h2.Distance > 0.02f)
+            // 全层对照只进入 avoid-trace.txt，不能用于通行或落点判定。
+            else if (Cast(bg, origin, unit, ProbeDistance, -1, out var h2) && h2.Distance > 0.02f)
                 result[i] = h2.Distance;
             else
                 result[i] = -1f;
@@ -435,13 +441,53 @@ internal static unsafe class NpcAvoidance
         return walls < 3;
     }
 
-    private static bool Cast(BGCollisionModule* bg, Vector3 o, Vector3 d, float dist, int mask, int[] flags, out RaycastHit hit)
+    private static void ValidateMovementMask(int mask)
+    {
+        if (mask is not (NpcCollisionWorld.Movement or NpcCollisionWorld.Furniture or NpcCollisionWorld.Indoor))
+            throw new CollisionUnavailableException("Unsupported movement collision mask");
+    }
+
+    internal static RaycastHit? SolidRay(Vector3 origin, Vector3 direction, float distance)
+        => Query(origin, direction, distance, NpcCollisionWorld.Movement);
+
+    // 与旧 Probe 不同，原生服务缺失不能解释为前方畅通。
+    private static RaycastHit? Query(Vector3 origin, Vector3 direction, float distance, int mask)
+    {
+        ValidateMovementMask(mask);
+        var framework = Framework.Instance();
+        var bg = framework == null ? null : framework->BGCollisionModule;
+        if (bg == null || bg->SceneManager == null) throw new CollisionUnavailableException("BGCollision unavailable");
+        // 室内辅助层沿用原有筛选，不把非移动层的触发器当作实体。
+        if (!Cast(bg, origin, direction, distance, mask, out var hit, mask == NpcCollisionWorld.Movement)) return null;
+        if (!float.IsFinite(hit.Distance) || hit.Distance < 0 || hit.Distance > distance)
+            throw new CollisionUnavailableException("Invalid collision distance");
+        return hit;
+    }
+
+    internal static float? CastDistance(Vector3 origin, Vector3 direction, float distance, int mask)
+    {
+        if (mask == NpcCollisionWorld.Indoor)
+        {
+            var body = CastDistance(origin, direction, distance, NpcCollisionWorld.Movement);
+            var extra = CastDistance(origin, direction, body ?? distance, NpcCollisionWorld.Furniture);
+            return extra ?? body;
+        }
+        if (Query(origin, direction, distance, mask) is not { } hit) return null;
+        // 低位水平射线命中上坡时交给逐点地面采样判断，避免把整段斜坡当作墙。
+        if (direction.Y == 0 && hit.Normal.Y >= 0.8f) return null;
+        return hit.Distance;
+    }
+
+    private static bool CastMovement(BGCollisionModule* bg, Vector3 origin, Vector3 direction, float distance, out RaycastHit hit)
+        => Cast(bg, origin, direction, distance, NpcCollisionWorld.Movement, out hit, true);
+
+    private static bool Cast(BGCollisionModule* bg, Vector3 o, Vector3 d, float dist, int mask, out RaycastHit hit, bool solid = false)
     {
         hit = default;
         RaycastHit h = default;
 
         bool ok;
-        fixed (int* pF = flags)
+        fixed (int* pF = solid ? FlagsSolid : FlagsGame)
             ok = bg->RaycastMaterialFilter(&h, &o, &d, dist, mask, pF);
 
         hit = h;

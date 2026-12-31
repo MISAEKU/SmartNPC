@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics.CodeAnalysis;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -76,7 +77,7 @@ public static unsafe class NpcFactory
     /// true = 占用一个随从槽位；false = 不占。
     /// 我们默认<b>不占</b>：这个 NPC 只是视觉 companion，抢玩家的随从位会影响真实随从。
     /// </param>
-    public static bool TrySpawn(bool reserveCompanionSlot, out NpcHandle handle, out string error)
+    public static bool TrySpawn(bool reserveCompanionSlot, [NotNullWhen(true)] out NpcHandle? handle, out string error)
     {
         handle = default;
         error   = string.Empty;
@@ -235,7 +236,7 @@ public static unsafe class NpcFactory
         return AutoIndex;
     }
 
-    private static bool IsUsableOverworldIndex(uint index)
+    internal static bool IsUsableOverworldIndex(uint index)
         => index != InvalidIndex && index >= PartySlotEnd && index <= OverworldEnd;
 
     /// <summary>
@@ -422,8 +423,12 @@ public static unsafe class NpcFactory
         //
         // 位置更新**没有**"重置动画"的副作用（v0.17.2 及之前每帧 SetPosition 一直正常），
         // 它是本方法的本职，无条件写。
-        gameObject->SetDrawOffset(0f, 0f, 0f);
         gameObject->SetPosition(position.X, position.Y, position.Z);
+        // 静止抱起时，原版 Slappy 可能只暂存跟随请求。根位置没被接受前
+        // 保留其抬高的绘制偏移，不在这一帧把角色拉到地面。
+        if (gameObject->Position.X == position.X && gameObject->Position.Y == position.Y
+            && gameObject->Position.Z == position.Z)
+            gameObject->SetDrawOffset(0f, 0f, 0f);
 
         // ⚠️ 但 SetRotation **有**副作用（重置动画状态，v0.17.3 定位）——
         // 只在朝向真的变了时才写。

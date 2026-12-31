@@ -54,10 +54,7 @@ public sealed unsafe class SubNpcManager
     private const float AnimWaitMaxSeconds = 4f;
 
     // ── 玩家实测速度（子 NPC 跑/走判定用；自己平滑一份，不依赖主控制器的私有状态）──
-    private Vector3 _lastPlayerPos;
-    private bool _hasPlayerPos;
-    private float _playerSpeed;
-    private float _playerRawSpeed;
+    private readonly PlayerGaitLatch _playerGait = new();
 
     /// <summary>
     /// 启动自动召唤是否已武装过（v0.18.69.23）。
@@ -66,6 +63,31 @@ public sealed unsafe class SubNpcManager
     private bool _autoSummonArmed;
 
     private readonly SubNpcRuntime[] _slots;
+    internal SlappyInput? Slappy { get; init; }
+    internal bool HasJumpFollower => Array.Exists(_slots,
+        s => s.Npc is { IsAlive: true } && s.Motion is { FollowEnabled: true, MirrorJumpEnabled: true });
+    internal bool HasLiveActor => Array.Exists(_slots, s => s.Npc is { IsAlive: true });
+
+    /// <summary>副 NPC 的目标交互统一叠加主配置的战斗可选开关。</summary>
+    internal bool CombatTargetingBlocked => NpcTargetable.CombatBlocked(_config, _condition);
+
+    private bool IsTargetableByPlayer(bool configured) => configured && !CombatTargetingBlocked;
+
+    internal void CollectPositions(NpcSeparation group, nint player, uint zone)
+    {
+        var com = ClientObjectManager.Instance();
+        if (com == null) return;
+        for (var i = 0; i < _slots.Length; ++i)
+        {
+            var rt = _slots[i];
+            if (rt.Motion == null || rt.SpawnDraw != null || rt.LastTerritory != zone
+                || rt.Npc is not { IsAlive: true } npc || npc.Address == player) continue;
+            // 换区和送走时可能留有旧地址。与 TickSlot 一样，只读创建表中仍匹配的对象。
+            var obj = com->GetObjectByIndex(npc.ObjectIndex);
+            if (obj != null && (nint)obj == npc.Address)
+                group.Add(i + 1, rt.Motion, NpcMotion.ToNumerics(obj->Position));
+        }
+    }
 
     public SubNpcManager(IPluginLog? log)
     {
@@ -92,24 +114,35 @@ public sealed unsafe class SubNpcManager
     public bool IsAlive(int slot)
         => slot >= 0 && slot < _slots.Length && _slots[slot].Npc is { IsAlive: true };
 
+    internal NpcBrain? InteractionBrain(int slot)
+        => IsAlive(slot) && _slots[slot] is { SpawnDraw: null, InvalidFrames: 0 } rt ? rt.Brain : null;
+
+    internal void TrySpeak(int slot, TryTopic topic) => InteractionBrain(slot)?.TrySpeak(topic);
+
     /// <summary>槽位状态描述（面板用）。</summary>
     public string StatusText(int slot)
     {
         if (slot < 0 || slot >= _slots.Length)
             return "？";
         var rt = _slots[slot];
-        if (rt.Npc is { IsAlive: true })
-            return rt.SpawnDraw is not null ? "点亮中…" : "在场";
-        if (rt.RespawnTimer > 0f)
-            return $"稍后自动回来（{rt.RespawnTimer:0} 秒）";
-        return "未召唤";
+        return NpcFeedback.Status(IsAlive(slot), rt.RespawnTimer, rt.SpawnDraw != null, rt.Motion);
     }
+
+    /// <summary>槽位的 SlappyGrabby 兼容性摘要，供副 NPC 面板和诊断使用。</summary>
+    public string CompatibilityText(int slot)
+        => slot >= 0 && slot < _slots.Length
+            ? _slots[slot].Compatibility.Summary
+            : "无效槽位";
+
+    internal NpcMotion? MotionOf(int slot)
+        => slot >= 0 && slot < _slots.Length ? _slots[slot].Motion : null;
 
     /// <summary>槽位角色地址（不在场 = IntPtr.Zero。副 NPC 窗口的语音试听用）。</summary>
     public nint NpcAddressOf(int slot)
         => slot >= 0 && slot < _slots.Length && _slots[slot].Npc is { IsAlive: true } h
             ? h.Address
             : nint.Zero;
+
 
     // ───────────────────────── 召唤 / 送走 ─────────────────────────
 
@@ -126,20 +159,17 @@ public sealed unsafe class SubNpcManager
 
         var player = _objectTable.LocalPlayer;
         if (player is null || player.Address == nint.Zero)
-        {
-            _chat?.PrintError("[SmartNpc] 还没进入游戏世界，稍后再试。");
             return;
-        }
 
         if (rt.Npc is { IsAlive: true })
         {
-            if (announce) _chat?.Print("[SmartNpc] 这个副 NPC 已经在场了。");
+            if (announce) NpcFeedback.Print(_chat, slot + 1, "已在场。");
             return;
         }
 
         if (!setting.Enabled)
         {
-            if (announce) _chat?.Print("[SmartNpc] 这个槽位还没启用（先勾上「启用」）。");
+            if (announce) NpcFeedback.Print(_chat, slot + 1, "请先勾选「启用槽位」。");
             return;
         }
 
@@ -149,7 +179,7 @@ public sealed unsafe class SubNpcManager
         if (!NpcFactory.TrySpawn(false, out var handle, out var error))
         {
             _log.Error("[SmartNpc] 副 NPC {0} 创建失败：{1}", slot + 1, error);
-            _chat?.PrintError($"[SmartNpc] 副 NPC {slot + 1} 创建失败：{error}");
+            NpcFeedback.CreationFailed(_chat, slot + 1, error);
             return;
         }
 
@@ -157,7 +187,7 @@ public sealed unsafe class SubNpcManager
         rt.Appearance = new NpcAppearance(_log);
         rt.Motion     = new NpcMotion();
         rt.Animator   = new NpcAnimator(_log, _data);
-        rt.Brain      = new NpcBrain(_log, _chat, rt.Animator);
+        rt.Brain      = new NpcBrain(_log, rt.Animator);
         rt.Behaviour  = new NpcBehavior(_log);
 
         rt.Motion.OnJump         = () => rt.Animator?.PlayJump();
@@ -183,7 +213,7 @@ public sealed unsafe class SubNpcManager
         var px = at.X - fwd.X * setting.FollowBehind + right.X * setting.FollowSide;
         var pz = at.Z - fwd.Z * setting.FollowBehind + right.Z * setting.FollowSide;
 
-        var py = NpcGround.Resolve(px, pz, at.Y, anchorToTarget: true);
+        var py = NpcGround.Resolve(px, pz, at.Y);
         if (!float.IsFinite(py) || MathF.Abs(py - at.Y) > 6f)
             py = at.Y;
 
@@ -214,20 +244,18 @@ public sealed unsafe class SubNpcManager
         NpcTargetable.Apply(
             (GameObject*)handle.Address,
             (GameObject*)player.Address,
-            setting.TargetableByPlayer ?? cfg.TargetableByPlayer,
+            IsTargetableByPlayer(setting.TargetableByPlayer ?? cfg.TargetableByPlayer),
             forceTrace: false,
             ourIndex: handle.ObjectIndex);
 
-        if (VoiceTuning.PresetId > 0)
-            NpcVoice.ApplyPreset((Character*)handle.Address, VoiceTuning.PresetId);
+        var preset = cfg.ForActor(setting).Voice.Preset;
+        if (preset > 0) NpcVoice.ApplyPreset((Character*)handle.Address, preset);
 
         // 名字：召唤瞬间就写一次（之后配置改名由 ApplySettings 的变更侦测接管）。
         rt.SeenName = null;
         PushName(slot);
 
         _log.Information("[SmartNpc] 副 NPC {0}（{1}）已创建：{2}", slot + 1, setting.Name, handle);
-        if (announce)
-            _chat?.Print($"[SmartNpc] 副 NPC {slot + 1}「{Core.NpcNaming.EffectiveName(setting.Name, "无名")}」来了。");
     }
 
     public void Dismiss(int slot)
@@ -268,17 +296,17 @@ public sealed unsafe class SubNpcManager
         // 名字是这个 NPC 的身份，抄过去会出现两个「缇娅」。称谓跟人格口吻走，照抄。
         s.Persona           = main.Persona;
         s.PlayerTitle       = main.PlayerTitle;
-        s.GlamourerDesignId = main.GlamourerDesignId;
         s.IdleEmoteRowId    = main.IdleEmoteRowId;
         s.IdleEmoteName     = main.IdleEmoteName;
         // FollowSide / FollowBehind 保留槽位自己的值 —— 三个副 NPC 都抄过去会叠在同一格。
 
         // v0.18.69.23：台词开关 / 节奏 / 姿势 / 动作概率全部抄齐（功能对齐）。
         s.AutoChatter          = main.AutoChatter;
-        s.ShowInChat           = main.ShowInChat;
+        s.AvoidRepeatedLines   = main.AvoidRepeatedLines;
         s.MinIdleSeconds       = main.MinIdleSeconds;
         s.MaxIdleSeconds       = main.MaxIdleSeconds;
         s.LineCooldownSeconds  = main.LineCooldownSeconds;
+        s.LineCooldownMaxSeconds = main.LineCooldownMaxSeconds;
         s.CloseTouchDistance   = main.CloseTouchDistance;
         s.SceneReactions       = main.SceneReactions;
         s.WeatherLines         = main.WeatherLines;
@@ -299,15 +327,30 @@ public sealed unsafe class SubNpcManager
         s.BalloonInherit = true;
 
         // 全部可空覆盖置回 null = 跟随主 NPC 的同名设置（要独立调再取消跟随）。
+        s.FollowEnabled            = null;
+        s.MirrorPlayerJump         = null;
+        s.RunDistance              = null;
+        s.AllowJump                = null;
+        s.IdleActions              = null;
+        s.AfkModeEnabled           = null;
+        s.AfkTimeoutSeconds        = null;
+        s.ExternalControlEnabled   = null;
+        s.ShareSlappyActor         = null;
         s.SpeedScale               = null;
         s.FollowStrength           = null;
+        s.FollowRadius             = null;
         s.ArriveDistance           = null;
+        s.VerticalArriveDistance   = null;
+        s.SecondaryArriveDistance  = null;
         s.FollowAgainDistance      = null;
         s.WalkDistance             = null;
         s.TeleportDistance         = null;
+        s.FollowHeightLimit        = null;
         s.TeleportHeight           = null;
         s.StuckTeleportSeconds     = null;
         s.AvoidanceEnabled         = null;
+        s.AvoidNpcs                = null;
+        s.AvoidPlayer              = null;
         s.DetourDuration           = null;
         s.DetourCooldown           = null;
         s.RoamRange                = null;
@@ -332,13 +375,9 @@ public sealed unsafe class SubNpcManager
         s.TargetableByPlayer       = null;
         s.AutoRespawnAfterZoneChange = null;
 
+        CopyMainDesign(slot, wholeSlot: true);
         SaveConfig();
         ApplySlotSettings(slot, forcePushIdle: true);
-        ApplySlotDesign(slot, announce: true);
-        PushName(slot);
-
-        _chat?.Print($"[SmartNpc] 副 NPC {slot + 1} 已复制主 NPC 设置"
-                     + (IsAlive(slot) ? "，并已即时生效。" : "（召唤时生效）。"));
     }
 
     // ───────────────────────── 设置推送 ─────────────────────────
@@ -363,8 +402,6 @@ public sealed unsafe class SubNpcManager
                 rt.SeenPersona = s.Persona;
                 if (rt.Brain is not null && Enum.IsDefined(typeof(NpcBrain.Persona), s.Persona))
                     rt.Brain.SetPersona((NpcBrain.Persona)s.Persona, speak: false);
-                if (rt.Behaviour is not null)
-                    rt.Behaviour.FollowBehind = FollowDistanceFor((NpcBrain.Persona)s.Persona, s.FollowBehind);
             }
 
             if (rt.SeenIdleRow != s.IdleEmoteRowId)
@@ -397,66 +434,77 @@ public sealed unsafe class SubNpcManager
         var rt = _slots[slot];
         var s  = _config.SubNpcs[slot];
 
+        var settings = _config.ForActor(s);
+        var avoidPlayer = s.AvoidPlayer ?? _config.AvoidPlayer;
         if (rt.Motion is not null)
         {
-            rt.Motion.SpeedScale           = s.SpeedScale           ?? _config.SpeedScale;
+            rt.Motion.Configure(settings, rt.Animator?.HasJumpAnim == true,
+                s.MirrorPlayerJump ?? _config.MirrorPlayerJump);
+            rt.Motion.AvoidNpcs            = s.AvoidNpcs ?? _config.AvoidNpcs;
+            rt.Motion.AvoidPlayer          = avoidPlayer;
             rt.Motion.TeleportDistance     = s.TeleportDistance     ?? _config.TeleportDistance;
+            rt.Motion.FollowHeightLimit = s.FollowHeightLimit ?? _config.FollowHeightLimit;
             rt.Motion.TeleportHeight       = s.TeleportHeight       ?? _config.TeleportHeight;
-            rt.Motion.AvoidanceEnabled     = s.AvoidanceEnabled     ?? _config.AvoidanceEnabled;
             rt.Motion.StuckTeleportSeconds = s.StuckTeleportSeconds ?? _config.StuckTeleportSeconds;
             rt.Motion.DetourDuration       = s.DetourDuration       ?? _config.DetourDuration;
             rt.Motion.DetourCooldown       = s.DetourCooldown       ?? _config.DetourCooldown;
-            rt.Motion.FollowStrength       = s.FollowStrength       ?? _config.FollowStrength;
-            rt.Motion.WalkLagDistance      = s.WalkDistance         ?? _config.WalkDistance;
-            rt.Motion.SpawnOffsetBehind    = _config.SpawnOffsetBehind;
+            rt.Motion.SpawnOffsetBehind    = s.FollowBehind;   // 与本槽实际召唤偏移一致
             rt.Motion.SpawnOffsetSide      = s.FollowSide;   // 召唤落点用槽位的侧偏
-            if (rt.Animator is not null)
-                rt.Motion.JumpEnabled = rt.Animator.HasJumpAnim;
+
         }
 
         if (rt.Behaviour is not null)
         {
-            rt.Behaviour.Enabled        = BrainTuning.BehaviourEnabled;
-            rt.Behaviour.RunDistance    = BehaviourTuning.RunDistance;
-            rt.Behaviour.WalkDistance   = BehaviourTuning.WalkDistance;
-            rt.Behaviour.StrayDistance  = BehaviourTuning.StrayDistance;
-            rt.Behaviour.ArriveDistance = Math.Clamp(s.ArriveDistance ?? _config.ArriveDistance, 0.5f, 8f);
-            rt.Behaviour.RoamRange      = Math.Clamp(s.RoamRange ?? _config.RoamRange, 1f, 20f);
-            rt.Behaviour.RoamMin        = Math.Clamp(s.RoamMin ?? _config.RoamMin, 0.5f, 8f);
+            rt.Behaviour.Enabled        = !rt.Afk.Active && BrainTuning.BehaviourEnabled;
+            rt.Behaviour.RunDistance    = settings.Follow.RunDistance;
+            rt.Behaviour.WalkDistance   = settings.Follow.WalkDistance;
+            rt.Behaviour.StrayDistance  = _config.StrayDistance;
+            rt.Behaviour.ArriveDistance = settings.Follow.ArriveDistance;
+            rt.Behaviour.VerticalArriveDistance = s.VerticalArriveDistance ?? _config.VerticalArriveDistance;
+            rt.Behaviour.SecondaryArriveDistance = s.SecondaryArriveDistance ?? _config.SecondaryArriveDistance;
+            rt.Behaviour.RoamRange      = Math.Clamp(s.RoamRange ?? _config.RoamRange, 1f, 30f);
+            rt.Behaviour.RoamMin        = Math.Clamp(s.RoamMin ?? _config.RoamMin, 0.5f, rt.Behaviour.RoamRange - 0.5f);
             rt.Behaviour.FollowAgainDistance = Math.Clamp(s.FollowAgainDistance ?? _config.FollowAgainDistance, 1f, 30f);
             rt.Behaviour.GesturesWhileMoving = !(s.BlockGesturesWhileMoving ?? _config.BlockGesturesWhileMoving);
             rt.Behaviour.IdleGestureMin = s.IdleGestureMin ?? _config.IdleGestureMin;
             rt.Behaviour.IdleGestureMax = MathF.Max(s.IdleGestureMax ?? _config.IdleGestureMax,
                                                      rt.Behaviour.IdleGestureMin + 1f);
-            rt.Behaviour.FollowBehind   = FollowDistanceFor((NpcBrain.Persona)s.Persona, s.FollowBehind);
-            rt.Behaviour.FollowSide     = s.FollowSide;
+            // 主 NPC 与副 NPC 共享同一套自主节奏。旧版副 NPC 漏推这两个字段，
+            // 导致副 NPC 永远用默认的 20 秒环顾和 45 秒搭话。
+            rt.Behaviour.LookAroundAfter = _config.LookAroundAfter;
+            rt.Behaviour.ChatTriggerIdle = _config.ChatTriggerIdle;
+            (rt.Behaviour.FollowBehind, rt.Behaviour.FollowSide) = _config.FollowCenter(s);
+            rt.Behaviour.AvoidPlayer    = avoidPlayer;
+            rt.Behaviour.FollowRadius   = s.FollowRadius ?? _config.FollowRadius;
         }
 
         if (rt.Brain is not null)
         {
             // ── 台词节奏 / 闲聊（全部按槽位）──
+            rt.Brain.AvoidRepeatedLines = s.AvoidRepeatedLines;
             rt.Brain.AutoChatter    = s.AutoChatter;
             rt.Brain.MinIdleSeconds = s.MinIdleSeconds;
             rt.Brain.MaxIdleSeconds = s.MaxIdleSeconds;
-            rt.Brain.ShowInChat     = s.ShowInChat;
-            rt.Brain.LineCooldownSeconds = Math.Max(0f, s.LineCooldownSeconds);
-            rt.Brain.NearChatDistance    = Math.Clamp(s.CloseTouchDistance, 0.3f, 8f);
+            rt.Brain.LineCooldownSeconds = settings.Dialogue.Minimum;
+            rt.Brain.LineCooldownMaxSeconds = settings.Dialogue.Maximum;
+            rt.Brain.NearChatDistance    = Math.Clamp(s.CloseTouchDistance, 0.05f, 8f);
             rt.Brain.Name = NpcNaming.EffectiveName(s.Name, "她");
             rt.Brain.PlayerTitle = string.IsNullOrWhiteSpace(s.PlayerTitle)
                 ? NpcLines.DefaultTitle
                 : s.PlayerTitle.Trim();
 
             // ── 呈现层按槽位覆盖（null/继承 = 沿用全局）──
-            rt.Brain.VoiceEnabledOverride   = s.VoiceInherit ? null : s.VoiceEnabled;
-            rt.Brain.VoiceLineIdOverride    = s.VoiceInherit ? null : Math.Clamp(s.VoiceLineId, 0, 9999);
-            rt.Brain.BalloonEnabledOverride = s.BalloonInherit ? null : s.BalloonEnabled;
-            rt.Brain.BalloonSecondsOverride = s.BalloonInherit ? null : Math.Clamp(s.BalloonSeconds, 0.5f, 30f);
-            rt.Brain.GestureChanceOverride  = Math.Clamp(s.GestureChancePercent, 0f, 100f);
+            rt.Brain.VoiceEnabledOverride = settings.Voice.Enabled;
+            rt.Brain.VoiceLineIdOverride = settings.Voice.Line;
+            rt.Brain.BalloonEnabledOverride = settings.Balloon.Enabled;
+            rt.Brain.BalloonSecondsOverride = settings.Balloon.Seconds;
+            rt.Brain.GestureChanceOverride = settings.Animation.ActionChance * 100f;
         }
 
         if (rt.Animator is not null)
         {
-            rt.Animator.LipSyncEnabled = s.LipSyncEnabled ?? _config.LipSyncEnabled;
+            rt.Animator.LipSyncEnabled = settings.Animation.LipSync;
+            rt.Animator.RestoreAutoWalkTimeline(_config.WalkTimelineId);
             rt.Animator.LipFlapSeconds = Math.Clamp(s.LipFlapSeconds ?? _config.LipFlapSeconds, 0.05f, 0.6f);
             rt.Animator.WalkSpeedScale    = s.WalkSpeedScale    ?? _config.WalkSpeedScale;
             rt.Animator.TurnPlaybackSpeed = s.TurnPlaybackSpeed ?? _config.TurnPlaybackSpeed;
@@ -517,35 +565,52 @@ public sealed unsafe class SubNpcManager
         rt.Animator.SetIdleEmote(choice?.PlayEmoteRow ?? 0, choice?.LoopTimeline ?? 0, (ushort)row);
     }
 
-    /// <summary>套用槽位配置的 Glamourer 设计（Guid.Empty = 保持抄玩家的外观不动）。</summary>
-    private void ApplySlotDesign(int slot, bool announce)
+    internal DesignResult? LastDesign(int slot) => _slots[slot].LastDesign;
+
+    internal void CopyMainDesign(int slot, bool wholeSlot = false)
     {
-        if (_config is null)
-            return;
+        if (_config is null) return;
+        var id = _config.GlamourerDesignId;
+        // 主配置没有名称。只使用同一 ID 的名字，找不到时清空之前的名称备份。
+        if (id != Guid.Empty) _glamourer?.RefreshDesigns();
+        var name = id == Guid.Empty ? string.Empty
+            : _glamourer?.GetDesigns().FirstOrDefault(item => item.Id == id).Name ?? string.Empty;
+        SelectDesign(slot, id, name, wholeSlot ? DesignCopy.Settings : DesignCopy.Appearance);
+    }
+
+    internal bool SelectDesign(int slot, Guid id, string name, DesignCopy copy = DesignCopy.None, bool announce = true)
+    {
+        if (_config is null || slot < 0 || slot >= _slots.Length || slot >= _config.SubNpcs.Count)
+            return false;
 
         var rt = _slots[slot];
-        var s  = _config.SubNpcs[slot];
-        rt.SeenDesignId = s.GlamourerDesignId;
+        var setting = _config.SubNpcs[slot];
+        var result = DesignResult.Apply(id, name, IsAlive(slot), _glamourer, rt.Appearance)
+            with { Copy = copy, Announce = announce };
 
-        if (s.GlamourerDesignId == Guid.Empty || rt.Appearance is null || rt.Npc is not { IsAlive: true })
-            return;
-
-        if (_glamourer is null)
+        // 复制针对配置，即使暂时无法换装也要同步设计 ID。手动选装被拒绝时保留原选择。
+        var accept = !result.Failed || copy != DesignCopy.None;
+        if (accept)
         {
-            if (announce) _chat?.Print("[SmartNpc] Glamourer 桥接不可用，外观保持抄玩家的。");
-            return;
+            setting.GlamourerDesignId = id;
+            setting.GlamourerDesignName = result.Name;
         }
 
-        var design = _glamourer.ResolveDesign(s.GlamourerDesignId);
-        if (design is null)
+        rt.SeenDesignId = setting.GlamourerDesignId;
+        rt.LastDesign = result;
+        result.Report(_chat, slot + 1);
+        return accept;
+    }
+
+    private void ApplySlotDesign(int slot, bool announce)
+    {
+        var setting = _config!.SubNpcs[slot];
+        if (!announce && setting.GlamourerDesignId == Guid.Empty)
         {
-            if (announce) _chat?.PrintError("[SmartNpc] 副 NPC 的外观设计读不出来：" + _glamourer.LastError);
+            _slots[slot].LastDesign = null;
             return;
         }
-
-        rt.Appearance.ApplyDesign(design);
-        if (announce)
-            _chat?.Print($"[SmartNpc] 副 NPC {slot + 1} 换上了「{s.GlamourerDesignName}」。");
+        SelectDesign(slot, setting.GlamourerDesignId, setting.GlamourerDesignName, announce: announce);
     }
 
     private void PushName(int slot)
@@ -564,29 +629,25 @@ public sealed unsafe class SubNpcManager
     }
 
     /// <summary>人格 → 跟随距离倍率（与主 NPC 同表）。</summary>
-    private static float FollowDistanceFor(NpcBrain.Persona persona, float configured)
-        => persona switch
-        {
-            NpcBrain.Persona.安静 => configured * 1.6f,
-            NpcBrain.Persona.弱气 => configured * 1.3f,
-            NpcBrain.Persona.元气 => configured * 0.75f,
-            _                      => configured,
-        };
-
     // ───────────────────────── 每帧驱动 ─────────────────────────
 
     /// <summary>
     /// 每帧驱动全部副 NPC。由主控制器在<b>所有主 NPC 提前 return 之前</b>调用 ——
     /// 主 NPC 不在场 / 点亮中 / 判死帧都必须照常跑。
     /// </summary>
-    public void Tick(float delta)
+    public void Tick(float delta, float? mirrorJump = null, bool playerActive = false)
     {
+        // 换区、未点亮、对象表失配等提前退出路径不能沿用上帧的候选。
+        foreach (var slot in _slots) slot.ClickTarget = null;
         if (_config is null || _objectTable is null)
             return;
 
         var player = _objectTable.LocalPlayer;
         if (player is null || player.Address == nint.Zero)
+        {
+            _playerGait.Reset();
             return;
+        }
 
         // ── 启动自动召唤（v0.18.69.23）：启用的槽位，本次启动进世界后自动叫出来 ──
         // 与主 NPC 的「打开插件自动召唤」同一个总开关（AutoSummonOnLoad）；
@@ -610,20 +671,8 @@ public sealed unsafe class SubNpcManager
 
         var playerPos = player.Position;
 
-        // 玩家实测速度（指数平滑，与主控制器同参数）。
-        var rawSpeed = 0f;
-        if (_hasPlayerPos)
-        {
-            var dxp = playerPos.X - _lastPlayerPos.X;
-            var dzp = playerPos.Z - _lastPlayerPos.Z;
-            rawSpeed = MathF.Sqrt(dxp * dxp + dzp * dzp) / MathF.Max(delta, 0.001f);
-        }
-        _hasPlayerPos  = true;
-        _lastPlayerPos = playerPos;
-        _playerSpeed   = _playerSpeed * 0.85f + rawSpeed * 0.15f;
-        _playerRawSpeed = rawSpeed;
-
         var territory = _clientState?.TerritoryType ?? 0;
+        _playerGait.Sample(playerPos, delta, territory);
 
         // ⚠️ 这版 Dalamud 的 IPlayerCharacter 不能显式写类型名（主控制器全程用 var 推断绕开），
         // 所以这里把各触发器需要的玩家数据**取样成标量**传下去，不传玩家对象。
@@ -646,14 +695,14 @@ public sealed unsafe class SubNpcManager
         {
             if (i >= _config.SubNpcs.Count)
                 break;   // Sanitize 还没跑过（理论上不该发生），别越界
-            TickSlot(i, delta, playerAddress, playerPos, playerRot, territory, jobRow, maxHp, currentHp, playerEntityId);
+            TickSlot(i, delta, playerAddress, playerPos, playerRot, territory, jobRow, maxHp, currentHp, playerEntityId, mirrorJump, playerActive);
         }
     }
 
     private void TickSlot(int slot, float delta, nint playerAddress, Vector3 playerPos,
                           float playerRotation, uint territory,
                           Lumina.Excel.RowRef<Lumina.Excel.Sheets.ClassJob>? jobRow,
-                          uint maxHp, uint currentHp, uint playerEntityId)
+                          uint maxHp, uint currentHp, uint playerEntityId, float? mirrorJump, bool playerActive)
     {
         var rt = _slots[slot];
         var setting = _config!.SubNpcs[slot];
@@ -712,6 +761,7 @@ public sealed unsafe class SubNpcManager
             rt.Brain?.ResetScene();
             rt.Motion?.Reset();
             rt.Animator?.Silence();
+            rt.Afk.Reset(rt.Behaviour);
             return;
         }
 
@@ -727,7 +777,7 @@ public sealed unsafe class SubNpcManager
             NpcTargetable.Apply(
                 (GameObject*)handle.Address,
                 (GameObject*)playerAddress,
-                setting.TargetableByPlayer ?? _config.TargetableByPlayer,
+                IsTargetableByPlayer(setting.TargetableByPlayer ?? _config.TargetableByPlayer),
                 forceTrace: false,
                 ourIndex: handle.ObjectIndex);
 
@@ -739,12 +789,32 @@ public sealed unsafe class SubNpcManager
             return;
         }
 
+        if (rt.Appearance?.TickRebuild() is bool visibleHuman && rt.LastDesign is { } design)
+            rt.LastDesign = design.Complete(visibleHuman, _chat, slot + 1);
+
+        var share = _config.OfferToSlappy(setting);
+        rt.CompatibilityTimer -= delta;
+        if (rt.CompatibilityTimer <= 0f || share || rt.Motion?.Actor.Selected == true)
+        {
+            rt.CompatibilityTimer = 0.5f;
+            rt.Compatibility = rt.Animator is { Frozen: false }
+                ? NpcSlappyCompatibilityProbe.Check(handle)
+                : NpcSlappyCompatibility.Missing("等待换区完成");
+        }
+        if (share)
+            Slappy?.Offer(slot + 1, rawObj->ObjectIndex, handle.Address, _objectTable, rt.Compatibility);
+        if (rt.Motion != null) rt.Motion.Actor.Ready = rt.Compatibility.Ready;
+
         // 可选中 + 嗓音保持 + 气泡生命周期（各自喂各自的地址，互不干扰）。
         var npcGo   = (GameObject*)handle.Address;
         var playerGo = (GameObject*)playerAddress;
         NpcTargetable.Apply(npcGo, playerGo,
-            setting.TargetableByPlayer ?? _config.TargetableByPlayer,
+            IsTargetableByPlayer(setting.TargetableByPlayer ?? _config.TargetableByPlayer),
             ourIndex: handle.ObjectIndex);
+
+        if (CombatTargetingBlocked)
+            NpcTargetable.ReleaseSelection(Plugin.TargetManager, handle.Address);
+        rt.ClickTarget = handle;
 
         // 嗓音按槽位：跟随主 NPC 设置，或用槽位自己的嗓音编号（每帧保持，换装会冲掉）。
         var presetId = setting.VoiceInherit ? VoiceTuning.PresetId : Math.Clamp(setting.VoicePresetId, 0, 255);
@@ -775,6 +845,10 @@ public sealed unsafe class SubNpcManager
         var toPlayer   = playerPos - here;
         var playerDist = new Vector3(toPlayer.X, 0f, toPlayer.Z).Length();
 
+        rt.Afk.Update(playerActive, delta, setting.AfkModeEnabled ?? _config.AfkModeEnabled,
+            setting.AfkTimeoutSeconds ?? _config.AfkTimeoutSeconds, rt.Motion, rt.Behaviour, rt.Brain, rt.Animator);
+        if (rt.Afk.Active || rt.Motion.Calling) mirrorJump = null;
+
         rt.Behaviour.TrackPlayerStillness(playerPos, delta);
         rt.Behaviour.PlayerInCombat = _condition?[ConditionFlag.InCombat] ?? false;
         rt.Behaviour.PlayerIsCrafting =
@@ -784,22 +858,35 @@ public sealed unsafe class SubNpcManager
          || (_condition?[ConditionFlag.ExecutingGatheringAction] ?? false)
          || (_condition?[ConditionFlag.Fishing] ?? false);
 
-        rt.Behaviour.Update(playerDist, delta);
+        rt.Behaviour.Update(playerDist, delta, rt.Motion.CurrentSpeed, _playerGait.Velocity,
+            rt.Motion.CanRoam && !rt.Motion.Calling && !rt.Animator.Frozen);
 
-        var goal = rt.Behaviour.Goal(here, playerPos, playerRotation, playerDist);
-        if (_playerSpeed >= MotionTuning.RunGaitThreshold)
+        var goal = rt.Motion.Calling ? new MoveGoal(here, Gait.站立, here.Y)
+            : rt.Behaviour.Goal(here, playerPos, playerRotation, playerDist,
+                rt.Animator.Frozen ? null : rt.Motion);
+        if (goal.Gait != Gait.站立 && _playerGait.IsRunning)
             goal = goal with { Gait = Gait.奔跑 };
 
-        // 站定时整个身体对准玩家（副 NPC 没有头部注视层，身体对准就是"看着你"）。
-        var facing = MathF.Atan2(playerPos.X - here.X, playerPos.Z - here.Z);
+        // 与主 NPC 相同。头/眼超出转幅并选择转身时才让身体追玩家，
+        // 其余时间保持当前朝向，避免副 NPC 永远像被磁铁拧着。
+        var toPlayerYaw = MathF.Atan2(playerPos.X - here.X, playerPos.Z - here.Z);
+        var turnBody = !rt.Afk.Active && rt.OverflowMode == 2;
+        rt.Motion.AllowFullTurn = turnBody;
+        var facing = turnBody ? toPlayerYaw : rt.Motion.CurrentRotation;
 
-        var actionBusy = rt.Animator.IsBusy;
+        var actionBusy = rt.Motion.ActionBlocksMovement(rt.Animator, mirrorJump);
+
+        // 与主 NPC 同源。玩家移动时，按槽位开关抑制副 NPC 新的闲聊和肢体动作，
+        // 避免主 NPC 已经安静跟随，副 NPC 却还在边走边说或边走边比划。
+        rt.Brain.SuppressGestureAndChatter = rt.Afk.Active || rt.Motion.Calling ||
+            (setting.BlockGesturesWhileMoving ?? _config.BlockGesturesWhileMoving)
+            && _playerGait.RawSpeed > 0.25f;
 
         var settling = rt.SettleTimer > 0f;
         if (settling)
         {
             rt.SettleTimer -= delta;
-            if (playerDist > 2.5f || _playerRawSpeed > 0.8f)
+            if (playerDist > 2.5f || _playerGait.RawSpeed > 0.8f)
                 rt.SettleTimer = 0f;
         }
 
@@ -808,37 +895,54 @@ public sealed unsafe class SubNpcManager
             rt.AnimWait += delta;
         var waitingAnim = !animReady && rt.AnimWait < AnimWaitMaxSeconds;
 
-        rt.Motion.Paused = settling || waitingAnim
-                           || rt.Brain.IsSpeaking || actionBusy;
+        rt.Motion.PlayerSpeed = _playerGait.Speed;
+        rt.Motion.SetPause(settling, waitingAnim, rt.Brain.IsSpeaking, actionBusy, rt.Afk.Active);
 
         if (rt.WasActionBusy && !actionBusy)
             rt.Animator.ResetLocomotionBookkeeping();
         rt.WasActionBusy = actionBusy;
 
-        rt.Motion.SpeedScale = 1f;
+        rt.Motion.SpeedScale = rt.Behaviour.Current == NpcBehavior.Behaviour.警戒
+            ? (setting.SpeedScale ?? _config.SpeedScale) * 0.85f
+            : (setting.SpeedScale ?? _config.SpeedScale);
+        // 与主 NPC 同源。NpcMotion 的走/跑基速由玩家实测速度派生，
+        // 副 NPC 之前漏掉这一帧输入，始终使用 FallbackWalk/FallbackRun。
         rt.Motion.PlayerPosition = playerPos;
         rt.Motion.PlayerRotation = playerRotation;
 
-        rt.Motion.Update(handle, goal, facing);
-
-        rt.Appearance?.TickRebuild();
+        if (!rt.Motion.Update(handle, goal, facing, delta, rt.Animator, Slappy, mirrorJump)) return;
+        if (rt.Motion.SecondaryReached) rt.Behaviour.SettleSecondary(here);
+        if (rt.Motion.ObstaclePending) rt.Brain.SuppressGestureAndChatter = true;
+        rt.Motion.ReportStall(_log, slot + 1, territory, goal, delta);
+        if (rt.Motion.JustReleased) rt.Behaviour.Reset();
 
         var turning = !rt.Motion.IsMoving && rt.Motion.TurningInPlace;
         rt.Animator.SetTurning(turning ? rt.Motion.TurnDirection : 0);
         rt.Animator.SetWalking(rt.Motion.IsMoving, rt.Motion.CurrentSpeed, rt.Motion.CurrentGait);
+        rt.Afk.ApplyPose(rt.Animator, delta, _log, slot + 1);
         rt.Animator.ApplyAuthority(rt.Motion.IsMoving, rt.Motion.CurrentSpeed, rt.Motion.CurrentGait);
 
         // 头部视线（v0.18.69.23 四轮）：与主 NPC 同位置（ApplyAuthority 之后）、同一套状态机。
-        ApplyHeadLook(slot, delta, playerDist, playerPos, playerEntityId);
+        // 外部接管时不碰（v0.18.69.32）。
+        if (!rt.Motion.ExternallyMoved)
+            ApplyHeadLook(slot, delta, playerDist, playerPos, playerEntityId);
+
+        // 休息期间跳过自动动作、情境及事件台词，仍要推进坐下起手、循环和口型计时。
+        if (rt.Afk.Active)
+        {
+            rt.Animator.UpdateLipSync(rt.Brain.IsSpeaking, delta);
+            rt.Brain.Update(handle, playerPos, delta);
+            return;
+        }
 
         // 待机小动作（与主 NPC 同一门控：玩家走时不插；闸门按槽位覆盖）。
         var blockWhileMoving = setting.BlockGesturesWhileMoving ?? _config.BlockGesturesWhileMoving;
-        var playerMoving = _playerRawSpeed > 0.25f;
+        var playerMoving = _playerGait.RawSpeed > 0.25f;
         var gestureGate = blockWhileMoving
             ? (!rt.Motion.IsMoving && !playerMoving)
             : !playerMoving;
 
-        if (gestureGate && !rt.Animator.IsTurning && rt.Behaviour.WantsIdleGesture(delta))
+        if (gestureGate && !rt.Motion.Calling && !rt.Motion.IsJumping && !rt.Motion.ObstaclePending && (setting.IdleActions ?? _config.IdleActions) && !rt.Motion.ExternallyMoved && !rt.Animator.IsTurning && rt.Behaviour.WantsIdleGesture(delta))
         {
             rt.Animator.PlayIdleGesture((int)rt.Brain.CurrentPersona);
             if (blockWhileMoving)
@@ -886,6 +990,14 @@ public sealed unsafe class SubNpcManager
 
         var character = (Character*)handle.Address;
         var go        = (GameObject*)handle.Address;
+
+        if (rt.Motion?.Actor is { Selected: true } actor)
+        {
+            if (!actor.Ready) return;
+            if (actor.LookAtPlayer && playerEntityId != 0) SetHeadTarget(character, playerEntityId);
+            else ClearHeadTarget(character);
+            return;
+        }
 
         // ①「始终不注视玩家」：最高优先级，直接完全关闭注视。
         if (s.NeverGazeAtPlayer ?? _config.NeverGazeAtPlayer)
@@ -1089,8 +1201,8 @@ public sealed unsafe class SubNpcManager
         for (var i = 0; i < _slots.Length && i < _config.SubNpcs.Count && n < capacity; ++i)
         {
             var rt = _slots[i];
-            if (rt.Npc is { IsAlive: true }
-                && (_config.SubNpcs[i].TargetableByPlayer ?? _config.TargetableByPlayer))
+            if (rt.Npc is { IsAlive: true } && rt.ClickTarget == rt.Npc
+                && IsTargetableByPlayer(_config.SubNpcs[i].TargetableByPlayer ?? _config.TargetableByPlayer))
                 list[n++] = (GameObject*)rt.Npc.Address;
         }
         return n;
@@ -1249,15 +1361,12 @@ public sealed unsafe class SubNpcManager
                     && tm.Target is { } t
                     && t.Address == rt.Npc.Address;
 
-        if (targeted && !rt.WasTargeted && setting.TouchLines)
-            brain.OnTouch(NpcLines.Touch.被选中, 15f);
-
-        rt.WasTargeted = targeted;
+        brain.UpdateSelection(targeted, setting.TouchLines);
 
         // 被注视 / 被靠近（转身路过的不算）。
         var toNpcYaw = MathF.Atan2(here.X - playerPos.X, here.Z - playerPos.Z);
         var facing   = MathF.Abs(NormalizeAngle(toNpcYaw - playerRotation)) < 0.6f;
-        var still    = _playerRawSpeed < 0.25f;
+        var still    = _playerGait.RawSpeed < 0.25f;
         var inRange  = playerDist is > 0.6f and < 8f;
 
         if (facing && still && inRange)
@@ -1287,7 +1396,6 @@ public sealed unsafe class SubNpcManager
         }
 
         // ── 表情回应（必须玩家当前目标是她；0.15 秒探一次）──
-        rt.EmoteReactCooldown -= delta;
         rt.EmoteProbeTimer    -= delta;
         if (rt.EmoteProbeTimer > 0f || !setting.EmoteReactions)
             return;
@@ -1306,7 +1414,7 @@ public sealed unsafe class SubNpcManager
 
         rt.LastPlayerEmoteId = emoteId;
 
-        if (!IsPlayerTargeting(rt.Npc.Address) || rt.EmoteReactCooldown > 0f)
+        if (!IsPlayerTargeting(rt.Npc.Address))
             return;
 
         var name = NpcAnimator.EmoteNames.TryGetValue(emoteId, out var n) ? n : string.Empty;
@@ -1319,11 +1427,8 @@ public sealed unsafe class SubNpcManager
         var pool = NpcEmoteReactions.Lines(brain.CurrentPersona, kind)
                 ?? NpcEmoteReactions.Lines(brain.CurrentPersona, NpcLines.React.通用);
 
-        if (pool is null)
+        if (!brain.OnEmote(name, pool))
             return;
-
-        rt.EmoteReactCooldown = 3f;
-        brain.OnEmote(name, pool);
 
         // 回应走语义映射表（与主 NPC 同一套，绝不做盲镜像）。
         var respName = NpcEmoteReactions.ResponseEmoteNameFor(name);
@@ -1388,12 +1493,16 @@ public sealed unsafe class SubNpcManager
     private sealed class SubNpcRuntime
     {
         public NpcHandle? Npc;
+        public NpcHandle? ClickTarget;
         public NpcAppearance? Appearance;
         public NpcMotion? Motion;
         public NpcAnimator? Animator;
         public NpcBrain? Brain;
         public NpcBehavior? Behaviour;
+        public readonly NpcAfkRest Afk = new();
         public NpcFactory.SpawnDrawState? SpawnDraw;
+        public NpcSlappyCompatibility Compatibility = NpcSlappyCompatibility.Missing("尚未召唤");
+        public float CompatibilityTimer;
 
         public float SettleTimer;
         public float AnimWait;
@@ -1412,6 +1521,7 @@ public sealed unsafe class SubNpcManager
         public int SeenPersona = -1;
         public int SeenIdleRow = -1;
         public Guid SeenDesignId = Guid.Empty;
+        public DesignResult? LastDesign;
         public string? SeenName;
 
         // 台词触发器状态（v0.18.69.23，与主 NPC 同名状态各自的份）。
@@ -1425,12 +1535,10 @@ public sealed unsafe class SubNpcManager
         public float CombatChatTimer;
         public bool HasHp;
         public float LastHpPercent = 1f;
-        public bool WasTargeted;
         public float GazeHold;
         public float CloseHold;
         public ushort LastPlayerEmoteId;
         public float EmoteProbeTimer;   // 0.15s 节流
-        public float EmoteReactCooldown;
 
         // ── 头部视线状态机（v0.18.69.23 四轮，与主 NPC 同名状态各自的份）──
         // 0=没超转幅 1=放弃追踪 2=转身追（身体转）。
@@ -1449,13 +1557,19 @@ public sealed unsafe class SubNpcManager
         /// <summary>清空运行时（槽位配置保留）。</summary>
         public void Clear()
         {
+            ClickTarget = null;
             Npc        = null;
             Appearance = null;
+            LastDesign = null;
+            Motion?.Reset();
             Motion     = null;
             Animator   = null;
             Brain      = null;
             Behaviour  = null;
+            Afk.Reset();
             SpawnDraw  = null;
+            Compatibility = NpcSlappyCompatibility.Missing("尚未召唤");
+            CompatibilityTimer = 0f;
             SettleTimer    = 0f;
             AnimWait       = 0f;
             WasActionBusy  = false;
@@ -1470,11 +1584,9 @@ public sealed unsafe class SubNpcManager
             JobPrimed  = false;
             WasInCombat = false;
             HasHp       = false;
-            WasTargeted = false;
             GazeHold    = 0f;
             CloseHold   = 0f;
             LastPlayerEmoteId = 0;
-            EmoteReactCooldown = 0f;
 
             // 视线状态一并重置（与主 NPC 语义一致：新的一局从"在看你"开始）。
             OverflowMode   = 0;

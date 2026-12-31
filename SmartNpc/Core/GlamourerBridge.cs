@@ -16,6 +16,7 @@ namespace SmartNpc.Core;
 /// </summary>
 public sealed class DesignAppearance
 {
+    internal string Name { get; init; } = string.Empty;
     public byte[] Customize = new byte[NpcAppearance.CustomizeLength];
     public byte[] Equipment = new byte[NpcAppearance.EquipmentLength];
 
@@ -158,7 +159,11 @@ public sealed class GlamourerBridge : IDisposable
 
             return _designDir = string.Empty;
         }
-        set => _designDir = value ?? string.Empty;
+        set
+        {
+            _designDir = value ?? string.Empty;
+            RefreshDesigns();
+        }
     }
 
     /// <summary>Glamourer 的配置文件目录（用于回退扫描设计列表）。</summary>
@@ -200,14 +205,26 @@ public sealed class GlamourerBridge : IDisposable
         }
     }
 
-    /// <summary>取设计列表（缓存 10 秒，避免 UI 每帧打 IPC）。</summary>
+    /// <summary>手动刷新、复制、重试或切换目录时丢弃列表与解析缓存。允许首次打开后再安装或恢复目录。</summary>
+    internal void RefreshDesigns()
+    {
+        lock (_cacheLock)
+        {
+            _cacheTime = default;
+            if (_designDir == string.Empty) _designDir = null;
+            InvalidateCache();
+        }
+    }
+
+    /// <summary>取设计列表。空列表也短暂缓存，避免打开面板时每帧打 IPC 和扫描磁盘。</summary>
     public List<(Guid Id, string Name)> GetDesigns()
     {
         lock (_cacheLock)
         {
-            if (_designCache.Count > 0 && (DateTime.UtcNow - _cacheTime).TotalSeconds < 10)
+            if ((DateTime.UtcNow - _cacheTime).TotalSeconds < (_designCache.Count == 0 ? 2 : 10))
                 return _designCache;
 
+            if (_designDir == string.Empty) _designDir = null;
             // 1) 先问 Glamourer 要清单（顺带验证它在不在运行）。
             var fromIpc = false;
             try
@@ -277,7 +294,6 @@ public sealed class GlamourerBridge : IDisposable
         return result;
     }
 
-    /// <summary>拉取并解析一份设计。失败返回 null（调用方回退到其他外观来源）。</summary>
     /// <summary>
     /// 取某个设计文件的最后写入时间（UTC）。文件不存在返回 null。
     /// 用于"在 Glamourer 里改了设计 → 插件自动应用"的文件变化检测。
@@ -311,6 +327,7 @@ public sealed class GlamourerBridge : IDisposable
     }
 
 
+    /// <summary>拉取并解析一份设计，失败返回 null 并更新 LastError。</summary>
     public DesignAppearance? ResolveDesign(Guid id)
     {
         if (id == Guid.Empty)
@@ -324,26 +341,17 @@ public sealed class GlamourerBridge : IDisposable
         // 不缓存就会在主线程上卡出 HITCH（实测 91ms）。
         // 设计内容在磁盘上不会自己变，所以按"文件最后写入时间"判定是否需要重读。
         var path = DesignDirectory.Length > 0 ? Path.Combine(DesignDirectory, $"{id}.json") : null;
-        if (path is not null && _cachedDesignId == id)
+        var stamp = GetStampUtc(id);
+        if (stamp.HasValue && _cachedDesignId == id && _cachedStamp == stamp && _cachedDesign is not null)
         {
-            try
-            {
-                var stamp = File.GetLastWriteTimeUtc(path);
-                if (_cachedStamp == stamp && _cachedDesign is not null)
-                    return _cachedDesign;
-            }
-            catch
-            {
-                // 取不到时间戳就当作需要重读。
-            }
+            LastError = string.Empty;
+            return _cachedDesign;
         }
 
         var result = ResolveDesignUncached(id, path);
-
         _cachedDesignId = id;
         _cachedDesign   = result;
-        _cachedStamp    = path is not null && File.Exists(path) ? File.GetLastWriteTimeUtc(path) : default;
-
+        _cachedStamp    = stamp ?? default;
         return result;
     }
 
@@ -361,7 +369,7 @@ public sealed class GlamourerBridge : IDisposable
             }
             catch (Exception ex)
             {
-                LastError = $"设计文件解析失败：{ex.Message}";
+                LastError = "设计文件无法解析，请检查文件内容。";
                 _log.Error(ex, $"[SmartNpc] 解析设计文件 {path} 失败。");
                 return null;
             }
@@ -383,7 +391,7 @@ public sealed class GlamourerBridge : IDisposable
         }
         catch (Exception ex)
         {
-            LastError = $"读取设计失败：{ex.GetBaseException().Message}";
+            LastError = "未找到设计文件，Glamourer 也未提供设计数据。";
             _log.Debug(ex, "[SmartNpc] JObject IPC 兜底失败。");
         }
 
@@ -397,10 +405,24 @@ public sealed class GlamourerBridge : IDisposable
 
     private DesignAppearance Parse(JsonElement root)
     {
-        var result = new DesignAppearance();
+        var result = new DesignAppearance
+        {
+            Name = root.TryGetProperty("Name", out var title) && title.ValueKind == JsonValueKind.String
+                ? title.GetString()?.Trim() ?? string.Empty : string.Empty,
+        };
 
         if (root.TryGetProperty("Customize", out var customize) && customize.ValueKind == JsonValueKind.Object)
             ParseCustomize(customize, result);
+
+        // 空对象、只有名字的文件不能被当作有效设计套上默认身体。仍兼容仅含装备的设计。
+        var hasGear = root.TryGetProperty("Equipment", out var equipment)
+            && equipment.ValueKind == JsonValueKind.Object
+            && equipment.EnumerateObject().Any(p => p.Value.ValueKind == JsonValueKind.Object
+                && (EquipSlotMap.ContainsKey(p.Name) || p.Name is "MainHand" or "OffHand")
+                && p.Value.TryGetProperty("ItemId", out var item)
+                && item.ValueKind == JsonValueKind.Number && item.TryGetInt64(out var itemId) && itemId >= 0);
+        if (result.Customize[0] == 0 && !hasGear)
+            throw new JsonException("设计没有可用的身体或装备数据。");
 
         // 防护：解析完 Race 仍然是 0 说明这份设计的身体数据不可用
         //（Race=0 是非法模型，会让重建出问题）。退回内置默认身体。
@@ -410,7 +432,7 @@ public sealed class GlamourerBridge : IDisposable
             result.Customize = NpcAppearance.DefaultCustomize();
         }
 
-        if (root.TryGetProperty("Equipment", out var equipment) && equipment.ValueKind == JsonValueKind.Object)
+        if (equipment.ValueKind == JsonValueKind.Object)
             ParseEquipment(equipment, result);
 
         return result;
@@ -434,7 +456,12 @@ public sealed class GlamourerBridge : IDisposable
             if (!property.Value.TryGetProperty("Value", out var valueToken) || valueToken.ValueKind != JsonValueKind.Number)
                 continue;
 
-            var value = (byte)Math.Clamp(valueToken.GetInt32(), 0, 255);
+            var raw = valueToken.GetInt32();
+            // 7.5 人形模型只支持种族 1 至 8。0 沿用仅装备设计的默认身体逻辑。
+            if (property.NameEquals("Race") && (raw < 0 || raw > 8))
+                throw new JsonException("设计的种族编号超出可用范围。");
+
+            var value = (byte)Math.Clamp(raw, 0, 255);
             if (value == 0)
                 continue;
 

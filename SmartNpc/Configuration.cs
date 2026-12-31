@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Dalamud.Configuration;
+using PirtenHandoff;
 
 namespace SmartNpc;
 
@@ -8,7 +9,44 @@ namespace SmartNpc;
 public sealed class Configuration : IPluginConfiguration
 {
     /// <summary>配置结构版本。以后加字段时递增，用于迁移。</summary>
-    public int Version { get; set; } = 1;
+    public int Version { get; set; } = 7;
+    public bool FollowEnabled { get; set; } = true;
+    public bool MirrorPlayerJump { get; set; } = true;
+    public bool AvoidRepeatedLines { get; set; } = true;
+    public bool AllowJump { get; set; } = true;
+    public bool IdleActions { get; set; } = true;
+    public bool ExternalControlEnabled { get; set; } = true;
+    // 主动上报与观察外部控制分开，旧配置升级后保持不发送。
+    public bool ShareSlappyActor { get; set; }
+
+    internal bool OfferToSlappy(SubNpcSetting? slot = null)
+        => (slot?.ExternalControlEnabled ?? ExternalControlEnabled)
+            && (slot?.ShareSlappyActor ?? ShareSlappyActor);
+
+    // 只从现有持久化字段解析。保留原生的负身后距离、空名称和语音行号 0 语义。
+    internal NpcSettings ForActor(SubNpcSetting? slot = null)
+    {
+        var walk = slot?.WalkDistance ?? WalkDistance;
+        var run = MathF.Max(walk + 0.8f, slot?.RunDistance ?? RunDistance);
+        var voice = slot is { VoiceInherit: false } ? slot : null;
+        var balloon = slot is { BalloonInherit: false } ? slot : null;
+        return new(slot?.Name ?? NpcName)
+        {
+            Follow = new(slot?.FollowEnabled ?? FollowEnabled, slot?.FollowBehind ?? FollowBehind,
+                slot?.FollowSide ?? SideOffset, slot?.FollowAgainDistance ?? FollowAgainDistance,
+                slot?.FollowStrength ?? FollowStrength, slot?.SpeedScale ?? SpeedScale,
+                slot?.ArriveDistance ?? ArriveDistance, run, walk),
+            Avoidance = new(slot?.AvoidanceEnabled ?? AvoidanceEnabled, slot?.AllowJump ?? AllowJump),
+            Dialogue = new(slot?.LineCooldownSeconds ?? LineCooldownSeconds,
+                slot?.LineCooldownMaxSeconds ?? LineCooldownMaxSeconds),
+            Voice = new(voice?.VoiceEnabled ?? VoiceEnabled, voice?.VoicePresetId ?? VoicePresetId,
+                voice?.VoiceLineId ?? VoiceLineId),
+            Balloon = new(balloon?.BalloonEnabled ?? BalloonEnabled, balloon?.BalloonSeconds ?? BalloonSeconds),
+            Animation = new(!(slot?.NeverGazeAtPlayer ?? NeverGazeAtPlayer), slot?.IdleActions ?? IdleActions,
+                slot?.LipSyncEnabled ?? LipSyncEnabled, (slot?.GestureChancePercent ?? GestureChancePercent) / 100f),
+            ExternalControlEnabled = slot?.ExternalControlEnabled ?? ExternalControlEnabled
+        };
+    }
 
     // ───────────────────────── 副 NPC（v0.18.69.22）─────────────────────────
 
@@ -28,6 +66,23 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary>常态跟随时的侧移（米）。偏一点才像"跟着"而不像"贴着"。</summary>
     public float SideOffset { get; set; } = 0.8f;
+
+    /// <summary>仅保留 .45 配置供回退。跟随不再使用召唤偏移。</summary>
+    public bool FollowFromSpawn { get; set; }
+
+    internal (float Behind, float Side) FollowCenter(SubNpcSetting? slot = null)
+    {
+        var persona = (Core.NpcBrain.Persona)(slot?.Persona ?? Persona);
+        return (Core.NpcBehavior.FollowDistanceFor(persona, slot?.FollowBehind ?? FollowBehind),
+            slot?.FollowSide ?? SideOffset);
+    }
+
+    internal const float MaxFollowHeight = 30f;
+    internal const float DefaultFollowHeight = 5f;
+    public float FollowHeightLimit { get; set; } = DefaultFollowHeight;
+    internal const float MaxFollowRadius = 3f;
+    /// <summary>跟随站位周围允许自然偏离的水平半径。0 保留原站位修正。</summary>
+    public float FollowRadius { get; set; } = .8f;
 
     /// <summary>超过这个距离就直接瞬移过去（米）。</summary>
     public float TeleportDistance { get; set; } = 14f;
@@ -82,6 +137,15 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary>近到这个距离以内算"到位"，转入待机（米）。</summary>
     public float ArriveDistance { get; set; } = 2.6f;
+
+    // 与水平容差同时满足才到位。跟随落差上限只决定哪些地形可以跨过。
+    internal const float DefaultVerticalArriveDistance = 1f;
+    internal const float MaxVerticalArriveDistance = 5f;
+    public float VerticalArriveDistance { get; set; } = DefaultVerticalArriveDistance;
+
+    /// <summary>跟随受阻满 3 秒可就地待机的球形半径（米）。0 关闭。</summary>
+    internal const float MaxSecondaryArriveDistance = 10f;
+    public float SecondaryArriveDistance { get; set; }
 
     /// <summary>游荡最远能走多远（米，相对锚点）。</summary>
     public float RoamRange { get; set; } = 7f;
@@ -153,6 +217,12 @@ public sealed class Configuration : IPluginConfiguration
     public bool TargetableByPlayer { get; set; } = true;
 
     /// <summary>
+    /// 战斗期间是否仍允许玩家选中 SNPC。关闭后，进入战斗时主 NPC 和副 NPC
+    /// 都会移除可选中状态，脱战后按 <see cref="TargetableByPlayer"/> 自动恢复。
+    /// </summary>
+    public bool TargetableInCombat { get; set; } = true;
+
+    /// <summary>
     /// 点击兜底（v0.18.39）。
     ///
     /// <para>第二轮 trace 的实锤：她在屏上可点选清单里、<c>GetIsTargetable()=Y</c>、
@@ -174,7 +244,7 @@ public sealed class Configuration : IPluginConfiguration
 
     // ── 说话配音（v0.18.36 引入，v0.18.37 改为真正的角色语音）──
 
-    /// <summary>她说话时是否发声。关闭 = 只有字幕 / 聊天栏。</summary>
+    /// <summary>她说话时是否发声。关闭配音不会关闭头顶气泡。</summary>
     public bool VoiceEnabled { get; set; } = true;
 
     /// <summary>
@@ -199,7 +269,7 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>
     /// 她说话时头顶弹<b>游戏原生气泡</b>（走 <c>Character.YellBalloon.OpenBalloon</c>，
     /// 和游戏里 NPC 喊话那一套是同一套，不是我们画的 UI）。
-    /// 关掉 = 只在聊天栏看到台词。
+    /// 关闭后游戏内不显示台词文字。
     /// </summary>
     public bool BalloonEnabled { get; set; } = true;
 
@@ -274,6 +344,8 @@ public sealed class Configuration : IPluginConfiguration
     /// <para>0 = 不冷却（回到 v0.18.50 的老手感）。建议 10~30 秒。</para>
     /// </summary>
     public float LineCooldownSeconds { get; set; } = 12f;
+    public float LineCooldownMaxSeconds { get; set; } = 24f;
+    internal const float MaxLineIntervalSeconds = 30 * 60;
 
     /// <summary>
     /// 贴到多近算「被靠近」（米，v0.18.51）。
@@ -317,7 +389,7 @@ public sealed class Configuration : IPluginConfiguration
     /// 玩家<b>选中她</b>并对她做表情动作时，她回一句（v0.18.53）。
     ///
     /// <para>⚠️ 触发纪律：<b>必须玩家当前目标就是她</b>，且是一个<b>新的</b>表情动作。
-    /// 没选中她 → 一句都不说。连做两个动作之间有 3 秒防连击。</para>
+    /// 表情回应独立冷却 2 秒，选中回应独立冷却 5 秒。</para>
     /// </summary>
     public bool EmoteReactions { get; set; } = true;
 
@@ -359,9 +431,6 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary>两句自言自语之间的最长间隔（秒）。</summary>
     public int MaxIdleSeconds { get; set; } = 40;
-
-    /// <summary>聊天栏也显示她说的话（关掉则只在日志里）。</summary>
-    public bool ShowInChat { get; set; } = true;
 
     // ───────────────────────── 外观设计 ─────────────────────────
 
@@ -419,6 +488,10 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>被挡住时是否会自动绕行。关掉她就会直愣愣地撞在柱子上。</summary>
     public bool AvoidanceEnabled { get; set; } = true;
 
+    /// <summary>移动时只给其他在场的主副 NPC 让行。与玩家避让、墙体避障分别控制。</summary>
+    public bool AvoidNpcs { get; set; } = true;
+    public bool AvoidPlayer { get; set; }
+
     /// <summary>互相避让的作用半径（米）。</summary>
     public float SeparationRadius { get; set; } = 1.6f;
 
@@ -467,7 +540,7 @@ public sealed class Configuration : IPluginConfiguration
     /// 而是看<b>玩家离她多远</b>。这个距离可以自定义：调小 = 玩家刚起步她就跟，
     /// 调大 = 允许玩家自己先走一段。
     /// </summary>
-    public float FollowAgainDistance { get; set; } = 4.5f;
+    public float FollowAgainDistance { get; set; } = 2.8f;
 
     /// <summary>
     /// 换区后自动重新召唤（v0.17.8）。
@@ -491,19 +564,7 @@ public sealed class Configuration : IPluginConfiguration
     public bool AutoSummonOnLoad { get; set; } = true;
 
     /// <summary>
-    /// 卡住 / 跟不上多少秒后强制瞬移到你身边（秒）。<b>0 = 关闭</b>（v0.18.2）。
-    ///
-    /// <para>为什么需要它：避障被挡住时原本只有两条出路 ——
-    /// 「矮障跳过去」与「卡住 3 秒且离目标 2 米以外才瞬移」。
-    /// 于是出现一个<b>死锁</b>：被<b>实心墙 / 关着的门</b>挡住，
-    /// 而目标恰好就在 2 米以内（跟随时你的站位点本来就在身后约 1.8 米），
-    /// 跳不了（实心墙不是矮障）、也不够远（不满足 distance &gt; 2f）——
-    /// 她就<b>永远站在原地</b>，而跟随触发又因为"你就在旁边"而不生效。
-    /// 用户实测：「跟着跟着突然愣在原地不动」。</para>
-    ///
-    /// <para>这里给一个兜底上限：被挡超过这个秒数就无条件瞬移到你身边，
-    /// 不再受距离与障碍类型限制。调小 = 更早脱困；调大 = 更能自己想办法。
-    /// 建议 2~5 秒。</para>
+    /// 普通跟随无进度超时（秒）。0 关闭普通兜底，不影响无出口 5 秒、越障失败或绕障超时。
     /// </summary>
     public float StuckTeleportSeconds { get; set; } = 3f;
 
@@ -549,6 +610,14 @@ public sealed class Configuration : IPluginConfiguration
     /// </summary>
     public void Sanitize()
     {
+        // 旧版本默认避让玩家。升级只切换一次，之后保留用户分别设置的开关。
+        var migrateYield = Version < 7;
+        if (migrateYield) AvoidPlayer = false;
+        Version = Math.Max(Version, 7);
+        SubNpcs ??= new();
+        SpeedScale = Clamp(SpeedScale, 0.25f, 3f);
+        WalkSpeedScale = Clamp(WalkSpeedScale, 0.25f, 3f);
+        WalkTimelineId = Clamp(WalkTimelineId, 0, ushort.MaxValue);
         // ── 基础量程（不依赖其他字段，随便钳）──
         FollowBehind       = Clamp(FollowBehind, -6f, 6f);   // 负值 = 站到玩家前面
         SideOffset         = Clamp(SideOffset, -8f, 8f);
@@ -586,6 +655,7 @@ public sealed class Configuration : IPluginConfiguration
 
         // v0.18.51：台词节奏 / 动作密度 / 时段来源
         LineCooldownSeconds = Clamp(LineCooldownSeconds, 0f, 300f);
+        LineCooldownMaxSeconds = Clamp(LineCooldownMaxSeconds, LineCooldownSeconds, MaxLineIntervalSeconds);
         // v0.18.52：下限从 0.5 放宽到 **0.05** —— 用户要"几乎贴在一起才算贴近"。
         CloseTouchDistance  = Clamp(CloseTouchDistance, 0.05f, 8f);
         GestureChancePercent = Clamp(GestureChancePercent, 0f, 100f);
@@ -601,9 +671,11 @@ public sealed class Configuration : IPluginConfiguration
         // 否则她会在边界反复"跑两步→走两步→又跑"，看起来很蠢。
         WalkDistance   = Clamp(WalkDistance, 0.5f, 30f);
         RunDistance    = Clamp(RunDistance, WalkDistance + 0.8f, 40f);
-        StrayDistance  = Clamp(StrayDistance, RunDistance + 1f, 60f);
+        StrayDistance  = Clamp(StrayDistance, RunDistance + 1f, 59f);
         TeleportDistance = Clamp(TeleportDistance, StrayDistance + 1f, 60f);
         ArriveDistance = Clamp(ArriveDistance, 0.5f, RunDistance);
+        VerticalArriveDistance = Clamp(VerticalArriveDistance, 0f, MaxVerticalArriveDistance);
+        SecondaryArriveDistance = Clamp(SecondaryArriveDistance, 0f, MaxSecondaryArriveDistance);
 
         // 游荡区间：先定上限再定下限，且下限必须小于上限。
         RoamRange = Clamp(RoamRange, 1f, 30f);
@@ -612,6 +684,7 @@ public sealed class Configuration : IPluginConfiguration
         // ── 细则参数 ──
         HeadTurnLimitDeg  = Clamp(HeadTurnLimitDeg, 20f, 160f);
         TurnChancePercent = Clamp(TurnChancePercent, 0f, 100f);
+        FollowHeightLimit = Clamp(FollowHeightLimit, 0f, MaxFollowHeight);
         TeleportHeight    = Clamp(TeleportHeight, 4f, 40f);
         TurnPlaybackSpeed = Clamp(TurnPlaybackSpeed, 0.25f, 3f);
 
@@ -619,6 +692,7 @@ public sealed class Configuration : IPluginConfiguration
         StuckTeleportSeconds = Clamp(StuckTeleportSeconds, 0f, 30f);
         SpawnOffsetBehind    = Clamp(SpawnOffsetBehind, -5f, 5f);
         SpawnOffsetSide      = Clamp(SpawnOffsetSide, -5f, 5f);
+        FollowRadius         = Clamp(FollowRadius, 0f, MaxFollowRadius);
         FollowStrength       = Clamp(FollowStrength, 0.5f, 2.5f);
         AutoRespawnDelay    = Clamp(AutoRespawnDelay, 1f, 15f);
         AfkTimeoutSeconds   = Clamp(AfkTimeoutSeconds, 1f, 3600f);   // 1 秒 ~ 1 小时
@@ -649,7 +723,10 @@ public sealed class Configuration : IPluginConfiguration
 
         for (var i = 0; i < SubNpcs.Count; ++i)
         {
-            var s = SubNpcs[i];
+            var s = SubNpcs[i] ??= new SubNpcSetting();
+            if (migrateYield) s.AvoidPlayer = null;
+            if (s.AfkTimeoutSeconds is { } seconds)
+                s.AfkTimeoutSeconds = Clamp(seconds, 1f, 3600f);
             s.Name        = (s.Name ?? string.Empty).Trim();
             s.PlayerTitle = (s.PlayerTitle ?? string.Empty).Trim();
             s.Persona     = Clamp(s.Persona, 0, 3);
@@ -663,6 +740,7 @@ public sealed class Configuration : IPluginConfiguration
             s.MinIdleSeconds       = Clamp(s.MinIdleSeconds, 5, 600);
             s.MaxIdleSeconds       = Clamp(s.MaxIdleSeconds, s.MinIdleSeconds, 1800);
             s.LineCooldownSeconds  = Clamp(s.LineCooldownSeconds, 0f, 300f);
+            s.LineCooldownMaxSeconds = Clamp(s.LineCooldownMaxSeconds, s.LineCooldownSeconds, MaxLineIntervalSeconds);
             s.CloseTouchDistance   = Clamp(s.CloseTouchDistance, 0.05f, 8f);
             s.IdleRelaxSeconds     = Clamp(s.IdleRelaxSeconds, 0f, 600f);
             s.IdleSwitchSeconds    = Clamp(s.IdleSwitchSeconds, 5f, 600f);
@@ -673,11 +751,17 @@ public sealed class Configuration : IPluginConfiguration
 
             // v0.18.69.23 二轮：可空覆盖钳制（null = 跟随主 NPC，不钳）。
             s.SpeedScale            = s.SpeedScale is { } v1 ? Clamp(v1, 0.25f, 3f) : null;
+            s.FollowRadius          = s.FollowRadius is { } radius ? Clamp(radius, 0f, MaxFollowRadius) : null;
             s.FollowStrength        = s.FollowStrength is { } v2 ? Clamp(v2, 0.5f, 2.5f) : null;
             s.ArriveDistance        = s.ArriveDistance is { } v3 ? Clamp(v3, 0.5f, 8f) : null;
             s.FollowAgainDistance   = s.FollowAgainDistance is { } v4 ? Clamp(v4, 1f, 30f) : null;
             s.WalkDistance          = s.WalkDistance is { } v5 ? Clamp(v5, 0.5f, 30f) : null;
+            if (s.RunDistance is { } run)
+                s.RunDistance = Clamp(run, (s.WalkDistance ?? WalkDistance) + 0.8f, 40f);
             s.TeleportDistance      = s.TeleportDistance is { } v6 ? Clamp(v6, 2f, 60f) : null;
+            s.VerticalArriveDistance = s.VerticalArriveDistance is { } vertical ? Clamp(vertical, 0f, MaxVerticalArriveDistance) : null;
+            s.SecondaryArriveDistance = s.SecondaryArriveDistance is { } secondary ? Clamp(secondary, 0f, MaxSecondaryArriveDistance) : null;
+            s.FollowHeightLimit     = s.FollowHeightLimit is { } limit ? Clamp(limit, 0f, MaxFollowHeight) : null;
             s.TeleportHeight        = s.TeleportHeight is { } v7 ? Clamp(v7, 4f, 40f) : null;
             s.StuckTeleportSeconds  = s.StuckTeleportSeconds is { } v8 ? Clamp(v8, 0f, 30f) : null;
             s.DetourDuration        = s.DetourDuration is { } v9 ? Clamp(v9, 0.1f, 5f) : null;
@@ -711,7 +795,7 @@ public sealed class Configuration : IPluginConfiguration
     private static float Clamp(float value, float min, float max)
     {
         if (min > max) (min, max) = (max, min);
-        return Math.Clamp(value, min, max);
+        return float.IsFinite(value) ? Math.Clamp(value, min, max) : min;
     }
 
     /// <summary>整数版 <see cref="Clamp(float,float,float)"/>。</summary>
@@ -731,6 +815,35 @@ public sealed class Configuration : IPluginConfiguration
 [Serializable]
 public sealed class SubNpcSetting
 {
+    public bool? FollowEnabled { get; set; }
+    public float? RunDistance { get; set; }
+    public bool? MirrorPlayerJump { get; set; }
+    public bool AvoidRepeatedLines { get; set; } = true;
+    public bool? AllowJump { get; set; }
+    public bool? IdleActions { get; set; }
+    // 各项留空时独立沿用主 NPC 设置。
+    public bool? AfkModeEnabled { get; set; }
+    public float? AfkTimeoutSeconds { get; set; }
+    public bool? ExternalControlEnabled { get; set; }
+    public bool? ShareSlappyActor { get; set; }
+
+    internal void DetachVoice(Configuration main)
+    {
+        if (!VoiceInherit) return;
+        VoiceEnabled = main.VoiceEnabled;
+        VoicePresetId = main.VoicePresetId;
+        VoiceLineId = main.VoiceLineId;
+        VoiceInherit = false;
+    }
+
+    internal void DetachBalloon(Configuration main)
+    {
+        if (!BalloonInherit) return;
+        BalloonEnabled = main.BalloonEnabled;
+        BalloonSeconds = main.BalloonSeconds;
+        BalloonInherit = false;
+    }
+
     /// <summary>槽位是否启用（启用 = 允许召唤；不代表已召唤）。</summary>
     public bool Enabled { get; set; }
 
@@ -766,9 +879,6 @@ public sealed class SubNpcSetting
     /// <summary>是否让她自言自语（闲聊）。</summary>
     public bool AutoChatter { get; set; } = true;
 
-    /// <summary>聊天栏也显示她说的话。</summary>
-    public bool ShowInChat { get; set; } = true;
-
     /// <summary>两句自言自语之间的最短间隔（秒）。</summary>
     public int MinIdleSeconds { get; set; } = 18;
 
@@ -777,6 +887,7 @@ public sealed class SubNpcSetting
 
     /// <summary>两句台词之间的全局最短间隔（秒，0 = 不冷却）。</summary>
     public float LineCooldownSeconds { get; set; } = 12f;
+    public float LineCooldownMaxSeconds { get; set; } = 24f;
 
     /// <summary>贴到多近算「被靠近」（米）。</summary>
     public float CloseTouchDistance { get; set; } = 2f;
@@ -850,8 +961,18 @@ public sealed class SubNpcSetting
     /// <summary>跟随强度（null = 跟随主 NPC）。</summary>
     public float? FollowStrength { get; set; }
 
+    /// <summary>跟随偏移半径。null 继承主 NPC，0 单独关闭。</summary>
+    public float? FollowRadius { get; set; }
+    public float? FollowHeightLimit { get; set; }
+
+    /// <summary>保留 .45 的旧值以便回退，不参与跟随。</summary>
+    public bool? FollowFromSpawn { get; set; }
+
     /// <summary>到位距离（null = 跟随主 NPC）。</summary>
     public float? ArriveDistance { get; set; }
+    public float? VerticalArriveDistance { get; set; }
+    /// <summary>次到位距离。null 继承主 NPC，0 单独关闭。</summary>
+    public float? SecondaryArriveDistance { get; set; }
 
     /// <summary>玩家离开多远重新跟随（null = 跟随主 NPC）。</summary>
     public float? FollowAgainDistance { get; set; }
@@ -870,6 +991,8 @@ public sealed class SubNpcSetting
 
     /// <summary>是否自动绕障（null = 跟随主 NPC）。</summary>
     public bool? AvoidanceEnabled { get; set; }
+    public bool? AvoidNpcs { get; set; }
+    public bool? AvoidPlayer { get; set; }
 
     /// <summary>绕行持续秒数（null = 跟随主 NPC）。</summary>
     public float? DetourDuration { get; set; }

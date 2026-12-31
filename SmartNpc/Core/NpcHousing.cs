@@ -6,16 +6,15 @@ using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using NativeObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
 
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine;
+using FFXIVClientStructs.FFXIV.Client.LayoutEngine.Group;
+
 namespace SmartNpc.Core;
 
 /// <summary>
 /// 住宅家具/庭具障碍层（v0.18.17 引入，v0.18.18 加固 + 落盘诊断）。
 ///
-/// <para><b>为什么 BGCollision 射线看不见家具：</b>
-/// 她的避障（<see cref="NpcAvoidance"/>）依赖 <c>BGCollisionModule</c> 射线
-/// （layerMask=1），那套射线只认<b>地形 + 静态建筑</b>碰撞体。住宅区摆放的
-/// 家具/庭具（<c>ObjectKind.HousingEventObject</c>）的碰撞体不在其中 ——
-/// 而她每帧 <c>SetPosition</c> 直接写位置，游戏自己的碰撞响应不参与，于是穿模。</para>
+/// <para>优先使用游戏实体。没有可查询碰撞的物件才退回绘制包围盒或半径估算。</para>
 ///
 /// <para><b>v0.18.18 加固（第一版实测无效后的三个疑点全部堵上）：</b>
 /// ① 逐对象 try/catch —— 旧版整表一个 try，对象表里一格坏的整个扫描就放弃；
@@ -26,11 +25,9 @@ namespace SmartNpc.Core;
 /// <para><b>v0.18.19（第二轮实测 circles=0，trace 只留最后一次扫描且没记全类型）：</b>
 /// ① trace 改<b>追加式</b>（带行数上限裁剪），并记录 24m 内<b>全类型对象普查</b>
 ///    + 最近的非玩家对象样本 —— 家具在对象表里到底是什么类型，下一轮数据直接给答案；
-/// ② 家具若被挂成 <c>EventObj</c>（市场板/召唤铃这类实体交互物的类型）也能兜住：
-///    障碍来源扩成 HousingEventObject + EventObj。代价是城里个别无形体的
-///    任务光点也会被绕开 —— 可接受的保守。</para>
+/// ② 普通交互物只按真实场景射线处理。住宅管理器仍可独立提供家具。</para>
 ///
-/// <para><b>已知取舍：</b>家具形状按圆粗化；地毯/垫子也会被算成障碍。</para>
+/// <para><b>已知取舍：</b>没有可信包围盒时按圆估计家具范围。</para>
 /// </summary>
 internal static unsafe class NpcHousing
 {
@@ -41,16 +38,7 @@ internal static unsafe class NpcHousing
         public uint    SubKind;
         public string  Name;
 
-        // ── v0.18.20 可站立顶面（修"她站不上庭具桥/家具平台"）──
-        //
-        // 用户点破的本质：家具不是"要绕开的障碍"，桥/平台是**可以站上去的地面**。
-        // BGCollision 射线（layerMask=1）只认地形+静态建筑，家具顶面永远不在
-        // 射线答案里 —— 她走到桥上就被 NpcGround 打到桥下的地形，直接"沉"下去。
-        //
-        // 解法：扫描时顺手算每件家具的世界包围盒（DrawObject.ComputeAxisAlignedBounds），
-        // 盒顶 Max.Y 就是"能站的那个面"。顶面高度合理（离家具底 0.05~1.6 米）
-        // 的标记为 Walkable —— 它们**从障碍表里除名**（能站的东西不是墙），
-        // 改由 NpcGround 在水平落点命中包围盒时把地面高度顶到 TopY。
+        // 仅为没有可查询实体的物件保留几何估算。
         public Vector3 Min;
         public Vector3 Max;
         public float   TopY;
@@ -63,6 +51,7 @@ internal static unsafe class NpcHousing
     private static List<Obstacle> Obstacles = new(64);
     private static List<Obstacle> Scanning = new(64);
 
+    private static int _nativeCount;
     private static float _scanCooldown;
     private static float _traceCooldown;
     private static int   _lastCircleCount = -1;   // -1 = 尚未扫描过，首轮必写
@@ -111,13 +100,16 @@ internal static unsafe class NpcHousing
     /// <summary>换区 / 送走她时清空（旧地图的家具在新地图上不存在）。</summary>
     public static void Reset()
     {
+        Active = false;
+        Outdoor = false;
+        _nativeCount = 0;
         Obstacles.Clear();
         Scanning.Clear();
         _scanCooldown = 0f;
     }
 
     /// <summary>
-    /// 每帧调用（内部 0.5s 节流）。center 用<b>玩家</b>位置 ——
+    /// 每帧调用（内部 0.25s 节流）。center 用<b>玩家</b>位置 ——
     /// 出生点/瞬移落点都围绕玩家，扫描圈以玩家为心才能提前覆盖落点。
     /// </summary>
     public static void Tick(float deltaTime, IObjectTable? objectTable, Vector3 center, nint selfAddress)
@@ -145,6 +137,19 @@ internal static unsafe class NpcHousing
         }
     }
 
+    internal static bool Active { get; private set; }
+    // GetFurnitureManager 在住宅区道路和室内都可用。只在明确加载室外区域时
+    // 收窄身体碰撞层，换区中或无法确定时保留室内门墙检测。
+    internal static bool Outdoor { get; private set; }
+
+    private static void UpdateArea(bool outdoor, bool indoor, bool hasFurnitureData)
+    {
+        // 区域先于家具列表可用时，室内也要检测门和地板。换区时两个指针
+        // 可能同时存在，只有明确在室外才排除道路上的辅助碰撞。
+        Active = outdoor || indoor || hasFurnitureData;
+        Outdoor = outdoor && !indoor;
+    }
+
     private static void Scan(IObjectTable? objectTable, Vector3 center, nint selfAddress)
     {
         if (objectTable is null)
@@ -156,6 +161,7 @@ internal static unsafe class NpcHousing
         BoxSamples.Clear();
         SeenAddresses.Clear();
         HousingSeenCount = 0;
+        _nativeCount = 0;
 
         var length = 0;
         try { length = objectTable.Length; } catch { return; }
@@ -207,11 +213,15 @@ internal static unsafe class NpcHousing
         // DrawObject 全在标准偏移，CS 源码 [Inherits<GameObject>] 确认）——
         // 当 GameObject* 用，现有半径/包围盒/可站立顶面逻辑全部直接生效，
         // 而且这批对象**真的有 DrawObject**，v0.18.20 的顶面方案这才真正跑得起来。
+        var outdoor = false;
+        var indoor = false;
         try
         {
             var hm = HousingManager.Instance();
             if (hm is not null)
             {
+                outdoor = hm->OutdoorTerritory != null;
+                indoor = hm->IndoorTerritory != null;
                 var fm = hm->GetFurnitureManager();
                 if (fm is not null)
                 {
@@ -259,6 +269,8 @@ internal static unsafe class NpcHousing
         }
 
         // 双缓冲交换：只整体替换，绝不清空旧缓存再慢慢填（中间帧会全裸奔）。
+        // 空房间也需要住宅地板层。普通场景的事件触发器不能开启该层。
+        UpdateArea(outdoor, indoor, HousingSeenCount >= 0 || _nativeCount != 0 || Scanning.Count != 0);
         (Obstacles, Scanning) = (Scanning, Obstacles);
 
         // ⚠️ 计数变量不能叫 walkable —— 上面的 for 循环体（子作用域）里已经用过这个名字，
@@ -279,6 +291,38 @@ internal static unsafe class NpcHousing
     /// <summary>本轮从 HousingManager 数组里看到的条目数（-1 = 不可用）。诊断用。</summary>
     public static int HousingSeenCount { get; private set; }
 
+    // 家具可能由多层组合构成。只在扫描周期内访问已激活的布局部件，不保存原生指针。
+    private static bool HasMovementSurface(SharedGroupLayoutInstance* group, int depth, ref int budget)
+    {
+        if (group == null || depth >= 8 || budget <= 0) return false;
+        var parts = group->Instances.Instances;
+        var count = parts.LongCount;
+        if (count <= 0 || count > 4096) return false;
+        for (var i = 0; i < count && budget > 0; i++)
+        {
+            budget--;
+            var node = parts[i].Value;
+            if (node == null || node->Instance == null) continue;
+            var part = node->Instance;
+            switch (part->Id.Type)
+            {
+                case InstanceType.SharedGroup:
+                    if (HasMovementSurface((SharedGroupLayoutInstance*)part, depth + 1, ref budget))
+                        return true;
+                    break;
+                case InstanceType.BgPart:
+                case InstanceType.CollisionBox:
+                    if (!part->IsActive || !part->IsColliderLoaded() || !part->IsColliderActive()) continue;
+                    var shape = part->GetCollider();
+                    if (shape != null && shape->Scene != null && (shape->VisibilityFlags & 1) != 0
+                        && (shape->LayerMask & NpcCollisionWorld.Movement) != 0)
+                        return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
     /// <summary>
     /// 把一个候选对象收进障碍表（对象表 / HousingManager 两个来源共用）。
     /// 返回 false = 被 kind/垂直/距离/容量过滤。
@@ -286,11 +330,8 @@ internal static unsafe class NpcHousing
     private static bool AddObstacle(nint address, byte kind, Vector3 pos, float rawRadius,
                                     uint subKind, string name, Vector3 center, bool fromObjectTable)
     {
-        // 对象表来源只认这两类（其余是玩家/NPC/光柱，不归家具层管）；
-        // HousingManager 来源跳过过滤 —— 数组里只会有住宅对象。
-        if (fromObjectTable
-            && kind != (byte)NativeObjectKind.HousingEventObject
-            && kind != (byte)NativeObjectKind.EventObj)
+        // 门的可交互模型在开启后仍可能存在。单凭绘制包围盒不能判断通道是否封闭。
+        if (fromObjectTable && kind != (byte)NativeObjectKind.HousingEventObject)
             return false;
 
         // 垂直方向差太远 = 楼上楼下，不算。
@@ -306,12 +347,27 @@ internal static unsafe class NpcHousing
         // ── 普查记账：全类型计数 + 就近样本 ──
         CensusKind(kind);
         RecordNearSample(kind, subKind, rawRadius, pos, distSq, name);
-        SeenAddresses.Add(address);
 
+        // 床头、扶手、桥栏会把整个绘制盒抬高。已有移动层实体时，脚底和
+        // 身体都按同一套原生射线判断，不再叠加包围盒或估算圆。
+        try
+        {
+            var budget = 256;
+            if (HasMovementSurface(((GameObject*)address)->SharedGroupLayoutInstance, 0, ref budget))
+            {
+                SeenAddresses.Add(address);
+                _nativeCount++;
+                return true;
+            }
+        }
+        catch
+        {
+            // 区域切换期间布局可能还没就绪，保留原有兜底。
+        }
         // ⚠️ 半径 ≤0 不再丢弃 —— 部分家具的 HitboxRadius 可能没填，
         // 丢弃 = 该漏的还是漏。给兜底半径，宁可多绕半步也不穿模。
         var r = rawRadius;
-        if (r <= 0f)
+        if (!float.IsFinite(r) || r <= 0f)
             r = FallbackRadius;
         r = Math.Clamp(r, 0.2f, MaxRadius);
 
@@ -336,9 +392,11 @@ internal static unsafe class NpcHousing
                 {
                     var bMinY = bp->Min.Y;
                     var bMaxY = bp->Max.Y;
-                    if (float.IsFinite(bMinY) && float.IsFinite(bMaxY)
-                        && bMaxY > bMinY
-                        && MathF.Abs(bMaxY - pos.Y) < 30f)   // 明显发疯的读数直接不信
+                    // 水平碰撞与顶面共用同一份世界包围盒。坏坐标不能生成无限平台。
+                    if (bp->Min.X < bp->Max.X && bMinY < bMaxY && bp->Min.Z < bp->Max.Z
+                        && MathF.Abs(bp->Min.X - pos.X) < 30f && MathF.Abs(bp->Max.X - pos.X) < 30f
+                        && MathF.Abs(bMinY - pos.Y) < 30f && MathF.Abs(bMaxY - pos.Y) < 30f
+                        && MathF.Abs(bp->Min.Z - pos.Z) < 30f && MathF.Abs(bp->Max.Z - pos.Z) < 30f)
                     {
                         bMin      = bp->Min;
                         bMax      = bp->Max;
@@ -356,6 +414,7 @@ internal static unsafe class NpcHousing
 
         if (Scanning.Count >= MaxObstacles)
             return false;
+        SeenAddresses.Add(address);
 
         Scanning.Add(new Obstacle
         {
@@ -369,12 +428,202 @@ internal static unsafe class NpcHousing
 
     /// <summary>
     /// 水平线段 <paramref name="from"/> → <paramref name="from"/> + <paramref name="unit"/> × <paramref name="dist"/>
-    /// 会不会撞进某个家具圆。返回<b>进入圆的进入距离</b>（<see cref="float.MaxValue"/> = 通畅）。
+    /// 返回进入家具包围盒或估算圆的最近距离（<see cref="float.MaxValue"/> = 通畅）。
     ///
-    /// <para><paramref name="selfRadius"/> 是她的身体半宽；起点已经落在某个圆内时该圆忽略
-    /// —— 否则她站在家具旁时所有方向都被判挡，卡死在原地。</para>
+    /// <para><paramref name="selfRadius"/> 为零时按射线实际高度检测，正值表示从脚底检查整个人。
+    /// 保留已重叠时离开家具的路径。</para>
     /// </summary>
     public static float SegmentHit(Vector3 from, Vector3 unit, float dist, float selfRadius)
+        => TraceSegment(from, unit, dist, selfRadius, null);
+
+    // 返回脚底高度的阻挡区间。估算圆沿用脚踝至肩部的高度，站位、扫掠和
+    // 松手退让共用同一判断。可信包围盒还要排除可以走上去的顶面。
+    private static (float Low, float High) BlockedFloors(in Obstacle item)
+    {
+        if (!item.HasBounds) return (item.Pos.Y - .05f - 1.6f, item.Pos.Y + 2.1f - .16f);
+        var high = item.Max.Y - .08f;
+        if (item.Walkable)
+            high = MathF.Min(high, MathF.BitDecrement(item.TopY - PirtenHandoff.AvoidancePlanner.StepLimit));
+        return (item.Min.Y - 1.73f, high);
+    }
+
+    // 仅在已与无碰撞盒的估算圆重叠时退让。不能把附近其它家具一并过滤。
+    private static bool Overlaps(Obstacle item, Vector3 feet)
+    {
+        if (item.HasBounds || !AtBodyHeight(item, feet.Y))
+            return false;
+        var dx = feet.X - item.Pos.X;
+        var dz = feet.Z - item.Pos.Z;
+        var radius = item.Radius + NpcDetour.BodyRadius;
+        // 与 BlocksBody 的接触判定一致，恰好相切时也允许朝外退出。
+        return dx * dx + dz * dz <= radius * radius;
+    }
+
+    internal static bool FindOverlap(Vector3 feet, out Vector3 away, out Vector3 tangent)
+    {
+        away = tangent = Vector3.Zero;
+        var found = false;
+        foreach (var item in Obstacles)
+        {
+            if (!Overlaps(item, feet)) continue;
+            found = true;
+            var offset = new Vector3(feet.X - item.Pos.X, 0, feet.Z - item.Pos.Z);
+            away += offset;
+            // 对向重叠时合力可能为零。保留一条实际圆周切线，优先取离圆心较远、
+            // 法向更稳定的接触。两个方向都必须逐个复核所有重叠圆。
+            if (offset.LengthSquared() > tangent.LengthSquared())
+                tangent = new(-offset.Z, 0, offset.X);
+        }
+        return found;
+    }
+
+    internal static bool LeavesOverlaps(Vector3 feet, Vector3 next)
+    {
+        foreach (var item in Obstacles)
+        {
+            if (!Overlaps(item, feet)) continue;
+            // 整条线段与每个重叠圆心的距离只增不减，不能从圆内穿向对面。
+            var offset = new Vector3(feet.X - item.Pos.X, 0, feet.Z - item.Pos.Z);
+            var delta = new Vector3(next.X - feet.X, 0, next.Z - feet.Z);
+            var dot = Vector3.Dot(offset, delta);
+            if (dot >= 0) continue;
+            // 远离地图原点时相切位移会舍入。用整段最近点复核，仅容许
+            // 0.1 mm 的坐标误差，且落点必须比起点离圆心更远。
+            if ((offset + delta).LengthSquared() <= offset.LengthSquared()) return false;
+            var nearest = offset + delta * Math.Min(1, -dot / delta.LengthSquared());
+            if (nearest.Length() + .0001f < offset.Length()) return false;
+        }
+        return true;
+    }
+
+    private static bool AtBodyHeight(in Obstacle item, float floor)
+    {
+        var (low, high) = BlockedFloors(item);
+        return floor >= low && floor <= high;
+    }
+
+    private static Vector3 BoxOffset(in Obstacle item, Vector3 feet)
+        => new(feet.X - Math.Clamp(feet.X, item.Min.X, item.Max.X), 0,
+               feet.Z - Math.Clamp(feet.Z, item.Min.Z, item.Max.Z));
+
+    // 薄板已压肩时，腰部射线可能完全碰不到板。取最近受阻圆上的真实法线。
+    internal static Vector3 BoxEscape(Vector3 feet, float radius)
+    {
+        var away = Vector3.Zero;
+        foreach (var item in Obstacles)
+        {
+            if (!item.HasBounds || !AtBodyHeight(item, feet.Y)) continue;
+            var offset = BoxOffset(item, feet);
+            if (offset.LengthSquared() <= radius * radius) away += offset;
+        }
+        return away;
+    }
+
+    // 可信包围盒对整段身体做连续检测，防止薄横板落在腰线和头部射线之间。
+    // 低台阶由地面采样决定能否踏上，估算圆仍沿用同层和退让规则。
+    internal static bool BlocksBody(Vector3 start, Vector3 dir, float length, float radius,
+        Vector3? leaving, float rise = 0)
+        => BlocksSweep(start, dir, length, radius, leaving, rise, false, out _);
+
+    internal static bool BlocksSweep(Vector3 start, Vector3 dir, float length, float radius,
+        Vector3? leaving, float rise, bool separating, out Vector3 obstruction)
+    {
+        // 常规行走只要知道这一步是否被挡。贴墙退让还需要从起点指向首次
+        // 接触点的水平向量，供运动层求切线。不能用终点或家具的扫描顺序代替。
+        obstruction = Vector3.Zero;
+        var end = start + dir * length;
+        float slope = length > 0 ? rise / length : 0;
+        float nearest = float.PositiveInfinity;
+        float first, last, entry;
+        foreach (var item in Obstacles)
+        {
+            // 只检查身体与物体在高度上相交的那段路。坡底到坡顶取整段
+            // 最高点会把已走出横板范围后的抬升也算进去，反向下坡同理。
+            var (low, high) = BlockedFloors(item);
+            first = 0;
+            last = MathF.Min(length, nearest);
+            if (low > high || !Clip(start.Y, slope, low, high, ref first, ref last)) continue;
+            entry = float.PositiveInfinity;
+            if (!item.HasBounds)
+            {
+                if (leaving is { } feet && Overlaps(item, feet)) continue;
+                TestDisk(item.Pos.X, item.Pos.Z, radius + item.Radius);
+                if (entry < nearest)
+                {
+                    if (!separating) return true;
+                    nearest = entry;
+                    var centre = dir * entry;
+                    var offset = new Vector3(item.Pos.X - start.X, 0, item.Pos.Z - start.Z) - centre;
+                    var gap = offset.Length();
+                    obstruction = gap > item.Radius ? centre + offset * (1 - item.Radius / gap) : centre;
+                }
+                continue;
+            }
+            var min = item.Min;
+            var max = item.Max;
+            if (Math.Max(start.X, end.X) < min.X - radius || Math.Min(start.X, end.X) > max.X + radius ||
+                Math.Max(start.Z, end.Z) < min.Z - radius || Math.Min(start.Z, end.Z) > max.Z + radius) continue;
+
+            // 圆盘扫过矩形等价于中心线穿过圆角扩张盒。两条矩形带覆盖直边，
+            // 四个角单独算最近点，避免把斜向擦过柜角的通道误封为方角。
+            if (length == 0 || (separating && first == 0))
+            {
+                var offset = BoxOffset(item, start);
+                if (offset.LengthSquared() <= radius * radius)
+                {
+                    // 起点已压到这一件家具时，整步只能沿切线或远离它。
+                    // 对凸盒，朝向外法线一侧的线段到盒子的距离不会减小。
+                    if (separating && Vector3.Dot(offset, dir) >= 0) continue;
+                    obstruction = -offset;
+                    return true;
+                }
+                if (length == 0) continue;
+            }
+            TestStrip(min, max, radius, 0);
+            TestStrip(min, max, 0, radius);
+            if (!separating && entry <= last) return true;
+            TestDisk(min.X, min.Z, radius);
+            TestDisk(min.X, max.Z, radius);
+            TestDisk(max.X, min.Z, radius);
+            TestDisk(max.X, max.Z, radius);
+            if (entry >= nearest) continue;
+            if (!separating) return true;
+            nearest = entry;
+            // 在局部坐标内取盒上最近点，地图坐标较大时保留亚毫米精度。
+            obstruction = new(Math.Clamp(dir.X * entry, min.X - start.X, max.X - start.X), 0,
+                              Math.Clamp(dir.Z * entry, min.Z - start.Z, max.Z - start.Z));
+        }
+        return float.IsFinite(nearest);
+
+        void TestStrip(Vector3 min, Vector3 max, float dx, float dz)
+        {
+            float enter = first, exit = last;
+            if (Clip(start.X, dir.X, min.X - dx, max.X + dx, ref enter, ref exit)
+                && Clip(start.Z, dir.Z, min.Z - dz, max.Z + dz, ref enter, ref exit))
+                entry = MathF.Min(entry, enter);
+        }
+
+        void TestDisk(float x, float z, float r)
+        {
+            if (entry == first) return;
+            var dx = x - start.X;
+            var dz = z - start.Z;
+            var projection = dx * dir.X + dz * dir.Z;
+            var t = Math.Clamp(projection, first, last);
+            var nearX = dx - dir.X * t;
+            var nearZ = dz - dir.Z * t;
+            if (nearX * nearX + nearZ * nearZ > r * r) return;
+            if (!separating || first == last) { entry = first; return; }
+            // 单位方向投影减去半弦长即入圆时刻。若横板在上坡途中才碰到
+            // 肩部，入圆时刻必须截到实际发生垂直重叠的区间内。
+            var side = dx * dir.Z - dz * dir.X;
+            var half = MathF.Sqrt(MathF.Max(0, r * r - side * side));
+            entry = MathF.Min(entry, Math.Clamp(projection - half, first, last));
+        }
+    }
+
+    internal static float TraceSegment(Vector3 from, Vector3 unit, float dist, float selfRadius,
+        Vector3? leaving, bool includeEstimated = true)
     {
         var best = float.MaxValue;
         if (Obstacles.Count == 0 || dist <= 0f)
@@ -386,47 +635,61 @@ internal static unsafe class NpcHousing
 
         var ux = unit.X / len;
         var uz = unit.Z / len;
+        var high = from.Y + (selfRadius > 0 ? 1.7f : 0);
 
         foreach (var o in Obstacles)
         {
-            // ⚠️ v0.18.20：可站立的家具（桥/平台）**不是墙** —— 挡她只会让她永远
-            // 上不了桥。可站立性交给 NpcGround 的顶面接管，避障只管真正过不去的。
-            if (o.Walkable)
+            if (o.HasBounds)
+            {
+                if (high < o.Min.Y || from.Y > o.Max.Y) continue;
+                // 旧放置检查按脚底传入身体半宽。步行扫掠按实际射线高度传入零，
+                // 由规划器结合命中点前后的地面区分低台阶与栏杆。
+                if (selfRadius > 0 && o.Walkable && PirtenHandoff.AvoidancePlanner.WithinStep(from.Y, o.TopY))
+                    continue;
+                if (from.X > o.Min.X && from.X < o.Max.X && from.Z > o.Min.Z && from.Z < o.Max.Z)
+                    continue;
+
+                // 长柜、桥面两端可远在交互半径以外。直接裁剪线段，避免用估算圆截短实体。
+                float entry = 0, exit = dist;
+                if (Clip(from.X, ux, o.Min.X - selfRadius, o.Max.X + selfRadius, ref entry, ref exit)
+                    && Clip(from.Z, uz, o.Min.Z - selfRadius, o.Max.Z + selfRadius, ref entry, ref exit)
+                    && exit > 0)
+                    best = MathF.Min(best, entry);
+                continue;
+            }
+            // 无绘制模型时的估算圆也必须区分楼层，不能封住正上方和下方的路。
+            if (!includeEstimated || (leaving is { } feet && Overlaps(o, feet))) continue;
+            if (from.Y > o.Pos.Y + 2.1f || high < o.Pos.Y - .05f)
                 continue;
 
             var ox = o.Pos.X - from.X;
             var oz = o.Pos.Z - from.Z;
 
-            // 起点在圆内：忽略这个圆（她已经在里面/贴着，判挡只会卡死自己）。
-            var r2 = o.Radius * o.Radius;
-            if (ox * ox + oz * oz <= r2)
-                continue;
-
-            // 圆心在行进方向上的投影。
-            var t  = ox * ux + oz * uz;
+            var t = ox * ux + oz * uz;
             var rr = o.Radius + selfRadius;
-            if (t > dist + rr)
-                continue;
-
-            // 线段上离圆心最近的点。
-            var tc = Math.Clamp(t, 0f, dist);
-            var cx = ox - ux * tc;
-            var cz = oz - uz * tc;
-            var d2 = cx * cx + cz * cz;
-
-            if (d2 <= rr * rr)
-            {
-                // 进入圆的距离：投影点往回收 √(rr² - d²)。
-                var hit = t - MathF.Sqrt(rr * rr - d2);
-                if (hit < 0f)
-                    hit = 0f;
-
-                if (hit < best)
-                    best = hit;
-            }
+            if (t < -rr || t > dist + rr) continue;
+            var side = ox * uz - oz * ux;
+            var chord = rr * rr - side * side;
+            if (chord < 0) continue;
+            var half = MathF.Sqrt(chord);
+            var enter = t - half;
+            var leave = MathF.Min(dist, t + half);
+            var inside = ox * ox + oz * oz <= o.Radius * o.Radius;
+            if (!inside && leave >= 0 && enter <= leave)
+                best = MathF.Min(best, MathF.Max(0, enter));
         }
 
         return best;
+    }
+
+    private static bool Clip(float start, float dir, float min, float max, ref float enter, ref float leave)
+    {
+        if (MathF.Abs(dir) < 1e-7f) return start >= min && start <= max;
+        var a = (min - start) / dir;
+        var b = (max - start) / dir;
+        enter = MathF.Max(enter, MathF.Min(a, b));
+        leave = MathF.Min(leave, MathF.Max(a, b));
+        return enter <= leave;
     }
 
     /// <summary>诊断用：当前缓存了多少个家具圆。</summary>
@@ -463,10 +726,9 @@ internal static unsafe class NpcHousing
     /// <para><paramref name="refY"/> 是她此刻的参考高度（射线打到的地形）：
     /// 只接受与参考高度差 ≤3.5 米的顶面 —— 楼上/头顶的架子不该把楼下的人吸上去。</para>
     ///
-    /// <para>命中判定用<b>世界包围盒</b>（比 HitboxRadius 的圆准得多：桥是长条，
-    /// 圆会把桥两头外的水面也算成"桥上"）。外扩 0.15 米容差，免得贴边就掉下去。</para>
+    /// <para>只采纳世界包围盒内、且不高于本次向下探测上限的顶面。</para>
     /// </summary>
-    public static float TopSurfaceAt(float x, float z, float refY)
+    public static float TopSurfaceAt(float x, float z, float refY, float ceiling = float.PositiveInfinity)
     {
         var best = float.NaN;
         foreach (var o in Obstacles)
@@ -474,11 +736,11 @@ internal static unsafe class NpcHousing
             if (!o.Walkable || !o.HasBounds)
                 continue;
 
-            if (x < o.Min.X - 0.15f || x > o.Max.X + 0.15f
-                || z < o.Min.Z - 0.15f || z > o.Max.Z + 0.15f)
+            if (x < o.Min.X || x > o.Max.X
+                || z < o.Min.Z || z > o.Max.Z)
                 continue;
 
-            if (MathF.Abs(o.TopY - refY) > 3.5f)
+            if (o.TopY > ceiling || MathF.Abs(o.TopY - refY) > 3.5f)
                 continue;
 
             if (float.IsNaN(best) || o.TopY > best)
@@ -573,6 +835,7 @@ internal static unsafe class NpcHousing
             sb.Append(string.Format("{0:HH:mm:ss} c=({1:F1},{2:F1},{3:F1}) circles={4}/{5} walk={6} housing={7}",
                 DateTime.Now, center.X, center.Y, center.Z, Obstacles.Count, MaxObstacles,
                 WalkableCount, HousingSeenCount));
+            sb.Append($" native={_nativeCount}");
 
             // 全类型普查：kind:数量, ...
             var kinds = new List<int>(KindCounts.Keys);

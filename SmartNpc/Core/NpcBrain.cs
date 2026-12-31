@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
-using Dalamud.Game.Text;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -18,7 +17,7 @@ namespace SmartNpc.Core;
 /// 阶段二（预留）：接入 LLM，把「当前情境 + 人格设定」喂进去生成台词。
 /// 接口已经留好——只要替换 <see cref="NextLine"/> 的实现，对话层不用动。
 /// </summary>
-public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator animator)
+public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
 {
     /// <summary>
     /// 人格档位。
@@ -59,9 +58,6 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     public int MinIdleSeconds { get; set; } = 18;
     public int MaxIdleSeconds { get; set; } = 40;
 
-    /// <summary>是否在聊天栏显示（关掉只写日志）。</summary>
-    public bool ShowInChat { get; set; } = true;
-
     /// <summary>
     /// 两句台词之间的<b>全局最短间隔</b>（秒，v0.18.51）。
     ///
@@ -73,8 +69,16 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     /// —— 那是你点名要她说话，不该被冷却挡住。</para>
     /// </summary>
     public float LineCooldownSeconds { get; set; } = 12f;
+    public float LineCooldownMaxSeconds { get; set; } = 24f;
 
-    private float _lineCooldown;
+    private readonly PirtenHandoff.DialogueScheduler _dialogue = new();
+    private float _elapsed;
+
+    // 每个 NPC 单独计时。玩家主动互动只看同类的上次回应，不占用自动台词间隔。
+    internal TimeProvider InteractionClock { get; init; } = TimeProvider.System;
+    private long? _lastSelection;
+    private long? _lastEmote;
+    private bool _wasTargeted;
 
     // ── v0.18.69.22：按 NPC 的呈现覆盖（副 NPC 用）──
     //
@@ -155,11 +159,21 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     public void NoticeTeleported()
     {
         var persona = PersonaPools.TryGetValue(CurrentPersona, out var found) ? found : PersonaPools[Persona.元气];
-        Speak(Pick(persona.Far));
+        SpeakPool("far", persona.Far);
     }
 
     private float _nextIdleLine = 10f;
-    private string _lastLine     = string.Empty;
+    private const int HistoryLimit = 3;
+    private readonly Dictionary<(Persona, string), List<string>> _recentLines = new();
+    public bool AvoidRepeatedLines
+    {
+        get;
+        set
+        {
+            if (field && !value) _recentLines.Clear();
+            field = value;
+        }
+    } = true;
 
     /// <summary>
     /// 「跟不上你」之类的远距台词冷却（秒）。
@@ -174,8 +188,10 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     {
         _npc          = handle;
         _nextIdleLine = 10f;
-        _lastLine     = string.Empty;
+        _recentLines.Clear();
         _farCooldown  = 0f;
+        _lastSelection = _lastEmote = null;
+        _wasTargeted = false;
 
         // 重新召唤 = 重新认识一次：情境记忆要清掉，
         // 否则"初见"这种一次性的场景会被当成"已经说过"而永远不再出现。
@@ -212,40 +228,24 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     /// <param name="hour">替换 <c>{艾时}</c>（右键「询问时间」用；-1 = 不替换）。</param>
     public void Speak(string line, bool force = false, string? weatherName = null, int hour = -1,
                       string? actionName = null)
-    {
-        if (string.IsNullOrWhiteSpace(line))
-            return;
+        => TrySpeakLine(line, force, weatherName, hour, actionName);
 
-        // v0.18.51：全局说话冷却（玩家主动触发的除外）。
-        if (!force && _lineCooldown > 0f)
-            return;
+    private bool TrySpeakLine(string line, bool force, string? weatherName, int hour, string? actionName)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return false;
+        if (!force && !_dialogue.Evaluate(new(LineCooldownSeconds, LineCooldownMaxSeconds,
+            false, "Automatic"), _elapsed).CanSpeak)
+            return false;
 
         // v0.18.50：出口统一替换 {{称谓}}（玩家称谓可配置，默认"主人"）。
         // v0.18.51：再加 {天气} / {艾时}。v0.18.64：{{动作}}（玩家刚做的动作名）。
         line = NpcLines.Resolve(line, PlayerTitle, weatherName, hour, actionName);
 
-        _lineCooldown = Math.Max(0f, LineCooldownSeconds);
-
-        _lastLine    = line;
         _speakingFor = 2.2f;
         IsSpeaking   = true;
         log.Debug("[SmartNpc] {0}：{1}", Name, line);
 
-        // 呈现走游戏自己的聊天栏：最稳，不构造 AtkUnit、不和原生 UI 打架。
-        //
-        // ⚠️ v0.18.69.26（用户要求）：台词改走**「默语」频道**（XivChatType.Echo）。
-        //   - 以前用 chat.Print(string)，落的是 Dalamud 默认频道（系统消息族），
-        //     会混在系统提示里、也会被玩家的"系统消息"过滤一并吞掉。
-        //   - 默语是游戏自带的「只说给自己看」频道（/echo 同款），不会发给服务器，
-        //     正好适合"她的台词"这种纯本地输出。
-        //   - ⚠️ 本版 Dalamud（API 15）的 Print(string) 已经没有 chatType 参数了
-        //     （第三个参数是 messageTag 的颜色），要指定频道只能走 XivChatEntry。
-        if (ShowInChat)
-            SpeakToEcho(line);
-
-        // v0.18.49 头顶气泡：走她自己 Character 上的 YellBalloon（游戏原生 NPC 喊话气泡），
-        // 和肢体动作/配音同一拍出，观感上"她正在说这句"。
-        // ⚠️ 放在聊天栏之后、配音之前：文字先出来，声音与开口动作跟上。
+        // 台词只在头顶气泡显示。配音和动作仍按各自的开关触发。
         if ((BalloonEnabledOverride ?? BalloonTuning.Enabled) && _npc is { } bubbleNpc && bubbleNpc.Address != nint.Zero)
             NpcBalloon.Show((Character*)bubbleNpc.Address, line, BalloonSecondsOverride ?? BalloonTuning.Seconds);
 
@@ -267,7 +267,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         // 匹配上了还要再过"命中概率"与"最小间隔"两道闸，不会句句比划。
         //
         // ⚠️ v0.17.4 沿用：「移动中不做动作」开着且她正在走 → 只说话不比划（推迟到停下）。
-        if (!SuppressGestureAndChatter)
+        if (!SuppressGestureAndChatter && !animator.ExternalTakeover)
         {
             var gesture = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride);
             if (gesture is not null)
@@ -276,39 +276,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
                 // 给 2.2 秒正好摇满两遍（用户点名："摇头不要重复两遍"）。
                 animator.Play(gesture, NpcGesture.DurationFor(gesture));
         }
-    }
-
-    /// <summary>
-    /// 把一句台词写进聊天栏的**「默语」**频道（v0.18.69.26，用户要求）。
-    ///
-    /// <para>⚠️ 本版 Dalamud（API 15）的 <c>IChatGui.Print(string)</c> 只有
-    /// (message, messageTag, tagColor) 三个参数 —— <b>没有频道选择</b>，
-    /// 直接 Print 落的是 Dalamud 默认频道（混在系统消息里）。
-    /// 要指定频道只能构造一个 <see cref="XivChatEntry"/> 交给 <c>Print(XivChatEntry)</c>。</para>
-    ///
-    /// <para>默语（<see cref="XivChatType.Echo"/>）= 游戏里 <c>/echo</c> 的频道：
-    /// 只在本地显示、不发往服务器，正好适合"她的台词"这种纯本地输出。
-    /// ⚠️ 玩家的聊天框要在「消息过滤」里勾上「默语」才看得到 —— 这是频道本身的性质，
-    /// 不是插件没说话（<c>log.Debug</c> 与头顶气泡都不受影响）。</para>
-    /// </summary>
-    private void SpeakToEcho(string line)
-    {
-        if (chat is null || string.IsNullOrEmpty(line))
-            return;
-
-        try
-        {
-            chat.Print(new XivChatEntry
-            {
-                Type    = XivChatType.Echo,
-                Message = $"「{Name}」{line}",
-            });
-        }
-        catch (Exception ex)
-        {
-            // 聊天栏只是"呈现层"——它出问题绝不能把她整个行为循环一起带走。
-            log.Debug(ex, "[SmartNpc] 台词写入默语频道失败。");
-        }
+        return true;
     }
 
     /// <summary>
@@ -332,7 +300,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
                      ?? ["……嗯。", "你好。", "来了。", "在呢。"];
 
         // ⚠️ 玩家点名打招呼 → force：不该被全局说话冷却挡掉。
-        Speak(PickLine(greetings), force: true);
+        SpeakPool("scene" + (int)Scene.初见, greetings, force: true);
 
         // 开场白已经算作对「初见」的反应了，标记掉，
         // 否则同一帧的行为层再跑一次情境反应，等于开场白说完又接一句。
@@ -355,8 +323,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         TickTopicCooldowns(delta);
 
         // v0.18.51：全局说话冷却 + 动作间隔计时 —— 同样必须放在所有提前 return 之前。
-        if (_lineCooldown > 0f)
-            _lineCooldown -= delta;
+        _elapsed += delta;
 
         NpcGesture.Tick(delta);
 
@@ -389,9 +356,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         var max   = Math.Max(min + 1, (int)(MaxIdleSeconds * scale));
         _nextIdleLine = Random.Shared.Next(min, max + 1);
 
-        var line = NextLine(npc, playerPosition);
-        if (!string.IsNullOrEmpty(line))
-            Speak(line);
+        NextLine(npc, playerPosition);
     }
 
     // ── 台词生成（接 LLM 时只替换这里）─────────────────────────────
@@ -463,7 +428,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         if (pool is null || pool.Length == 0)
             return false;
 
-        Speak(PickLine(pool));
+        if (!SpeakPool("scene" + (int)scene, pool)) return false;
 
         // 冷却比普通闲聊长一点：情境切换不该连着说三句。
         _sceneCooldown = 8f;
@@ -471,7 +436,11 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     }
 
     /// <summary>重置情境记忆（重新召唤 / 换区时叫）。</summary>
-    public void ResetScene() => _lastReactedScene = Scene.平静;
+    public void ResetScene()
+    {
+        _lastReactedScene = Scene.平静;
+        _wasTargeted = false;
+    }
 
     // ── v0.18.50：分情境开口（战斗 / 天气 / 时段 / 玩家互动）────────────
     //
@@ -514,9 +483,21 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     public bool OnDayPhase(NpcLines.DayPhase phase, float cooldown = 300f)
         => SpeakTopic("phase" + (int)phase, NpcLines.PhaseLines(CurrentPersona, phase), cooldown);
 
-    /// <summary>玩家主动互动（被选中 / 被注视 / 被靠近）与她的关心 / 称赞。</summary>
+    /// <summary>只响应新选中。持续选中、冷却内点击、关闭互动时的选中都不补发。</summary>
+    public bool UpdateSelection(bool targeted, bool enabled)
+    {
+        var newSelection = targeted && !_wasTargeted;
+        _wasTargeted = targeted;
+        return newSelection && enabled && OnTouch(NpcLines.Touch.被选中);
+    }
+
     public bool OnTouch(NpcLines.Touch touch, float cooldown = 20f)
-        => SpeakTopic("touch" + (int)touch, NpcLines.TouchLines(CurrentPersona, touch), cooldown);
+    {
+        var pool = NpcLines.TouchLines(CurrentPersona, touch);
+        return touch == NpcLines.Touch.被选中
+            ? TryRespond("touch" + (int)touch, pool, ref _lastSelection, TimeSpan.FromSeconds(5))
+            : SpeakTopic("touch" + (int)touch, pool, cooldown);
+    }
 
     /// <summary>
     /// 天气变了，说一句<b>带真实天气名词</b>的话（v0.18.51）。
@@ -554,10 +535,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         // 去重**完全交给控制器**：它比对 ClassJob 行号，只有"切到了与现在不同的职业"
         // 才调过来一次（骑士→骑士 一句都不说）。这里再加话题冷却属于重复设卡，
         // 只会把真的换职业那一次吃掉。
-        var line = NpcJobLines.Decorate(PickLine(pool), CurrentPersona, jobName);
-        Speak(line, force: true);
-
-        return true;
+        return SpeakPool("job:" + jobName, pool, force: true, jobName: jobName);
     }
 
     /// <summary>
@@ -566,17 +544,24 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
     /// <para>⚠️ 判重由控制器负责 —— 它比对 <c>EmoteController.EmoteId</c>，
     /// 只有"新起了一个动作"且"当前目标就是她"才调这里一次。</para>
     ///
-    /// <para>⚠️ 走 <c>force</c>：这是你主动对她做的事，不该被全局台词冷却吃掉。
-    /// 控制器那边另有一个 3 秒的防连击闸。</para>
+    /// <para>每个 NPC 的所有表情动作共用 2 秒冷却，控制器只在返回 true 时播放回应动作。</para>
     /// </summary>
     public bool OnEmote(string? emoteName, string[]? pool)
+        => TryRespond("emote" + (int)NpcEmoteReactions.KindFor(emoteName),
+            pool, ref _lastEmote, TimeSpan.FromSeconds(2), emoteName);
+
+    private bool TryRespond(string key, string[]? pool, ref long? last, TimeSpan interval, string? actionName = null)
     {
-        if (pool is null || pool.Length == 0)
+        if (pool is not { Length: > 0 })
             return false;
 
-        // v0.18.64：把玩家刚做的动作名传进去 —— 台词里的 {{动作}} 会被替换成它，
-        // "（看了你一眼）"这种敷衍话升级成"「张望」？……嗯，我看见了"。
-        Speak(PickLine(pool), force: true, actionName: emoteName);
+        // 使用单调时钟，避免卡帧或低帧率让冷却随帧时间截断而延长。
+        var now = InteractionClock.GetTimestamp();
+        if (last is long previous && InteractionClock.GetElapsedTime(previous, now) < interval)
+            return false;
+
+        if (!SpeakPool(key, pool, force: true, actionName: actionName)) return false;
+        last = now;
         return true;
     }
 
@@ -596,18 +581,33 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         if (_topicCooldowns.ContainsKey(key))
             return false;
 
+        if (!SpeakPool(key, pool, force: true, weatherName: NpcEnvironment.WeatherNoun,
+            hour: NpcEnvironment.EorzeaHour)) return false;
         _topicCooldowns[key] = cooldown;
-
-        Speak(PickLine(pool), force: true,
-              weatherName: NpcEnvironment.WeatherNoun,
-              hour: NpcEnvironment.EorzeaHour);
-
         return true;
+    }
+
+    internal void TrySpeak(TryTopic topic)
+    {
+        switch (topic)
+        {
+            case TryTopic.天气:   ForceSample(NpcEnvironment.Weather); break;
+            case TryTopic.时段:   ForceSample(NpcEnvironment.Phase); break;
+            case TryTopic.战斗:   ForceSample(NpcLines.Combat.进入); break;
+            case TryTopic.被选中: ForceSample(NpcLines.Touch.被选中); break;
+            case TryTopic.关心:   ForceSample(NpcLines.Touch.受伤关心); break;
+            case TryTopic.称赞:   ForceSample(NpcLines.Touch.战斗称赞); break;
+        }
     }
 
     /// <summary>面板「试说一句」用：无视开关与冷却，立刻来一句。</summary>
     public void ForceSample(NpcLines.Weather kind)
-        => ForceTopic("weather" + (int)kind, NpcLines.WeatherLines(CurrentPersona, kind));
+    {
+        if (NpcLines.WeatherLines(CurrentPersona, kind) is { Length: > 0 } pool)
+            ForceTopic("weather" + (int)kind, pool);
+        else if (NpcLines.WeatherNameLines(CurrentPersona) is { Length: > 0 } names)
+            SpeakPool("weathername", names, force: true, weatherName: NpcEnvironment.WeatherNoun);
+    }
 
     /// <inheritdoc cref="ForceSample(NpcLines.Weather)"/>
     public void ForceSample(NpcLines.DayPhase phase)
@@ -626,10 +626,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         if (pool is null || pool.Length == 0)
             return;
 
-        _topicCooldowns[key] = 0f;   // 试说不留冷却（下一帧就被 TickTopicCooldowns 清掉）
-
-        // ⚠️ force = 面板试说是玩家点的，必须立刻说。
-        Speak(PickLine(pool), force: true);
+        SpeakPool(key, pool, force: true);
     }
 
     /// <summary>话题冷却里就闭嘴；不在冷却里就说一句并起冷却。</summary>
@@ -641,15 +638,12 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
         if (_topicCooldowns.ContainsKey(key))
             return false;
 
+        if (!SpeakPool(key, pool, weatherName: weatherName)) return false;
         _topicCooldowns[key] = cooldown;
-
-        // ⚠️ 这里**不加** Decorate：台词库里每条都是完整的句子（自带语气与标点），
-        // 再套一层语气词会变成"才不是啦，……哦，是你。"这种怪句子。
-        Speak(PickLine(pool), weatherName: weatherName);
         return true;
     }
 
-    private string NextLine(NpcHandle npc, Vector3 playerPosition)
+    private void NextLine(NpcHandle npc, Vector3 playerPosition)
     {
         var here    = PositionOf(npc);
         var offset  = here - playerPosition;
@@ -659,62 +653,43 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
 
         // v0.18.66：贴身档阈值走配置（原硬编码 2.2f）。
         // ⚠️ switch 关系模式要求编译期常量 —— MathF.Max(...) 会 CS9135，必须用 `_ when` 臂。
-        var nearCut = MathF.Max(0.3f, NearChatDistance);
-        var (pool, isFar) = distance switch
+        var nearCut = MathF.Max(0.05f, NearChatDistance);
+        if (distance > 8f)
         {
-            > 8f    => (persona.Far,  true),
-            _ when distance < nearCut => (persona.Near, false),
-            _        => (persona.Idle, false),
-        };
-
-        // ⚠️ v0.18.1：跟不上你、正在狂奔追的这段时间里，Far 池台词必须限频，
-        // 否则"我跟不上 / 等等我"会一直刷（用户反馈"跟不上的时候聊天框刷屏"）。
-        // 冷却期间直接不开口；追上之后冷却自然衰减完，再回到正常闲聊节奏。
-        // 瞬移追上时的那句抱怨走 NoticeTeleported，不受这里限制（不会漏）。
-        if (isFar && _farCooldown > 0f)
-            return string.Empty;
-
-        // 尽量别重复上一句。
-        var chosen = pool[Random.Shared.Next(pool.Length)];
-        for (var attempt = 0; attempt < 4; ++attempt)
-        {
-            var candidate = pool[Random.Shared.Next(pool.Length)];
-            if (candidate != _lastLine)
-            {
-                chosen = candidate;
-                break;
-            }
+            if (_farCooldown <= 0f && SpeakPool("far", persona.Far)) _farCooldown = 30f;
         }
-
-        if (isFar)
-            _farCooldown = 30f;   // 一句"跟不上"够用了，30 秒后再考虑下一句
-
-        // ⚠️ v0.18.50：不再套 Decorate —— 台词库里每条都是自带语气标点的完整句子。
-        return chosen;
+        else if (distance < nearCut) SpeakPool("near", persona.Near);
+        else SpeakPool("idle", persona.Idle);
     }
 
-    /// <summary>
-    /// 挑一句：尽量别重复上一句。
-    ///
-    /// ⚠️ 台词库 v0.18.50 之后每格都有 80+ 条完整句子（自带语气与标点），
-    /// 所以不再额外套语气词（旧的 <c>Decorate</c> 已删 —— 套上去会变成
-    /// "才不是啦，……哦，是你。"这种怪句子）。
-    /// </summary>
-    private string PickLine(string[] pool)
+    // 记录替换称谓、天气、职业等变量之前的模板。小池全命中时取最早说过的一句。
+    private bool SpeakPool(string key, string[] pool, bool force = false, string? weatherName = null,
+        int hour = -1, string? actionName = null, string? jobName = null)
     {
-        if (pool.Length == 0)
-            return string.Empty;
-
-        var chosen = pool[Random.Shared.Next(pool.Length)];
-
-        for (var attempt = 0; attempt < 4; ++attempt)
+        var topic = (CurrentPersona, key);
+        _recentLines.TryGetValue(topic, out var recent);
+        string? chosen = null;
+        int best = int.MaxValue, count = 0;
+        foreach (var template in pool)
         {
-            var candidate = pool[Random.Shared.Next(pool.Length)];
-            if (candidate != _lastLine)
-                return candidate;
+            if (string.IsNullOrWhiteSpace(template)) continue;
+            int age = recent?.IndexOf(template) ?? -1;
+            if (age > best) continue;
+            if (age < best) { best = age; count = 0; }
+            // 在同等优先级的候选中等概率选取，不生成临时数组。
+            if (Random.Shared.Next(++count) == 0) chosen = template;
         }
-
-        return chosen;
+        if (chosen == null) return false;
+        var line = jobName == null ? chosen : NpcJobLines.Decorate(chosen, CurrentPersona, jobName);
+        if (!TrySpeakLine(line, force, weatherName, hour, actionName)) return false;
+        if (AvoidRepeatedLines)
+        {
+            recent ??= _recentLines[topic] = new(HistoryLimit);
+            recent.Remove(chosen);
+            if (recent.Count == HistoryLimit) recent.RemoveAt(0);
+            recent.Add(chosen);
+        }
+        return true;
     }
 
     /// <summary>
@@ -736,8 +711,6 @@ public sealed unsafe class NpcBrain(IPluginLog log, IChatGui? chat, NpcAnimator 
             Persona.弱气 => "那、那个……我是来跟着你的……可、可以吗？",
             _            => "……嗯。你好。",
         };
-
-    private static string Pick(params string[] options) => options[Random.Shared.Next(options.Length)];
 
     private static Vector3 PositionOf(NpcHandle npc)
     {

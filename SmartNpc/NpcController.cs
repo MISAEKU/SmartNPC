@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Diagnostics.CodeAnalysis;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -36,18 +37,13 @@ public sealed unsafe class NpcController : IDisposable
     // ── 玩家实测速度（v0.13.0）──
     // 移动层的基速由它派生，于是"你走她小走、你跑她小跑"。
     // 只取水平分量：斜坡/跳台上的垂直速度不代表走路快慢。
-    private Vector3 _lastPlayerPos;
-    private bool    _hasPlayerPos;
-    private float   _playerSpeed;
+    private readonly PlayerGaitLatch _playerGait = new();
 
-    // ── 玩家跳跃检测（v0.18.8 demo）──
-    private float _lastPlayerY;      // 玩家上一帧 Y（算垂直速度用）
-    private bool  _hasPlayerY;
-    private float _playerVySmooth;   // 玩家垂直速度（轻平滑）
-    private bool  _wasPlayerGrounded = true;   // 玩家上一帧是否在地面（离地判定用，v0.18.10）
+    private readonly PlayerJumpDetector _playerJump = new();
+    private readonly NpcSeparation _npcGroup = new();
     private NpcFactory.SpawnDrawState? _spawnDraw;
     private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
-    private float _lastTime;
+    private double _lastTime;
     private float _delta;
 
     // ── 站稳窗口（v0.18.17，修「换区后她出现时立刻跟随会平移一段距离」）──
@@ -107,14 +103,13 @@ public sealed unsafe class NpcController : IDisposable
     /// <summary>对象表验证连续失败的帧数（v0.17.7）。连续 60 帧失败才判死。</summary>
     private int _invalidFrames;
 
-    /// <summary>玩家瞬时速度（未平滑，米/秒）。打断动作判定用 —— 要的就是"一走就断"。</summary>
-    private float _playerRawSpeed;
-
     private GlamourerBridge? _glamourer;
     private NpcMotion? _motion;
     private NpcAnimator? _animator;
     private NpcBrain? _brain;
     private NpcBehavior? _behaviour;
+    private float _slappyProbeTimer;
+    private NpcSlappyCompatibility _slappyCompatibility = NpcSlappyCompatibility.Missing("尚未召唤");
 
     /// <summary>v0.18.55：Penumbra 个人分组桥（召唤挂 / 送走解）。</summary>
     private Core.PenumbraBridge? _penumbra;
@@ -133,6 +128,9 @@ public sealed unsafe class NpcController : IDisposable
     /// <summary>移动层（面板与诊断读它）。</summary>
     public NpcMotion? Motion => _motion;
 
+    /// <summary>主 NPC 当前是否满足 SlappyGrabby 的人形宠物控制前置条件。</summary>
+    public NpcSlappyCompatibility SlappyCompatibility => _slappyCompatibility;
+
     private IFramework?        _framework;
     private IObjectTable?      _objectTable;
     private IClientState?      _clientState;
@@ -140,6 +138,8 @@ public sealed unsafe class NpcController : IDisposable
     private Dalamud.Plugin.Services.IDataManager? _data;
     private Configuration? _config;
     private IDalamudPluginInterface? _pi;
+    private SlappyInput? _slappy;
+    internal SlappyInput? Slappy => _slappy;
     private ICondition? _condition;
 
     /// <summary>自建诊断文件（由 <c>Plugin</c> 注入）。Dalamud 日志到 100MB 就停写，不能依赖它。</summary>
@@ -231,6 +231,7 @@ public sealed unsafe class NpcController : IDisposable
         _clientState = clientState;
         _chat        = chat;
         _pi          = pi;
+        _slappy = new SlappyInput(pi);
 
         // 战斗 / 生产状态要靠它判断（"该不该凑过来搭话"）。
         // 没给也不致命：行为层会一直当成"平静"，退化成纯跟随。
@@ -248,11 +249,12 @@ public sealed unsafe class NpcController : IDisposable
 
         // v0.18.69.22：副 NPC（随从）管理器 —— 最多 3 个槽位，各持一套与主 NPC
         // 同源的运行栈。由本控制器的每帧回调在**所有主 NPC 提前 return 之前**驱动。
-        SubNpcs = new SubNpcManager(_log);
+        SubNpcs = new SubNpcManager(_log) { Slappy = _slappy };
         SubNpcs.Attach(objectTable, clientState, chat, data, config, condition, _glamourer);
         SubNpcs.ConfigSaveRequested = SaveConfig;
         SubNpcs.OnNameRepaired = OnNpcNameRepaired;   // v0.18.69.28：副 NPC 名字补写后也让 Penumbra 重画
 
+        ApplySettings(config);
         _framework.Update += OnFrameworkUpdate;
     }
 
@@ -267,13 +269,50 @@ public sealed unsafe class NpcController : IDisposable
 
     public bool HasNpc => _npc is { IsAlive: true };
 
+    /// <summary>把配置的可选开关与当前战斗状态合并，作为所有目标交互出口的唯一判据。</summary>
+    internal bool CombatTargetingBlocked => NpcTargetable.CombatBlocked(_config, _condition);
+
+    private bool IsTargetableByPlayer(bool configured) => configured && !CombatTargetingBlocked;
+
+    internal string StatusText => NpcFeedback.Status(HasNpc, _respawnTimer, _spawnDraw != null, _motion);
+
     /// <summary>动作/表情模块（供面板读它从 Emote 表载入的真实动作名）。</summary>
     public NpcAnimator? Animator => _animator;
 
     /// <summary>由 Plugin 接到 <c>SavePluginConfig</c>（配置对象本身不该管持久化）。</summary>
     public Action? ConfigSaveRequested { get; set; }
 
-    private void SaveConfig() => ConfigSaveRequested?.Invoke();
+    internal string? SaveError { get; private set; }
+    private float _saveDelay;
+    internal bool SavePending => _saveDelay > 0;
+    internal bool SettingsChanged { get; private set; }
+    internal void QueueSave()
+    {
+        SettingsChanged = true;
+        _saveDelay = 1.5f;
+    }
+
+    internal void TickSave(float delta)
+    {
+        if (_saveDelay > 0 && (_saveDelay -= delta) <= 0) SaveConfig();
+    }
+
+    private void SaveConfig()
+    {
+        _saveDelay = 0;
+        try
+        {
+            if (ConfigSaveRequested is null) throw new InvalidOperationException("未连接配置保存接口");
+            _config?.Sanitize();
+            ConfigSaveRequested();
+            SaveError = null;
+        }
+        catch (Exception ex)
+        {
+            SaveError = "设置保存失败，请重试。";
+            _log.Error(ex, "[SmartNpc] 保存配置失败");
+        }
+    }
 
     // ── v0.18.45 显示名同步（目标信息栏/名牌）──
     /// <summary>上一轮推送进 ApplySettings 的配置名 —— 用于侦测"玩家改了名"。</summary>
@@ -321,7 +360,7 @@ public sealed unsafe class NpcController : IDisposable
 
     /// <summary>读不到就是空列表——面板据此显示"Glamourer 没装/没找到设计"。</summary>
     public IReadOnlyList<(Guid Id, string Name)> GetDesigns()
-        => _glamourer?.GetDesigns() ?? new List<(Guid, string)>();
+        => _glamourer is null ? Array.Empty<(Guid, string)>() : _glamourer.GetDesigns();
 
     public bool GlamourerAvailable => _glamourer is not null && _glamourer.GetDesigns().Count > 0;
 
@@ -331,10 +370,17 @@ public sealed unsafe class NpcController : IDisposable
     public IReadOnlyList<(Guid Id, string Name)> GetPenumbraCollections()
         => _penumbra?.GetCollections() ?? new List<(Guid, string)>();
 
+    [MemberNotNullWhen(true, nameof(_config))]
+    private bool HasConfiguration(out string error)
+    {
+        error = _config is null ? "配置尚未就绪。" : string.Empty;
+        return _config is not null;
+    }
+
     /// <summary>面板选中一个分组：记住 + 她在场就立刻挂上（带 redraw）。</summary>
     public bool ApplyPenumbraCollection(Guid id, string name, out string error)
     {
-        error = string.Empty;
+        if (!HasConfiguration(out error)) return false;
 
         if (_penumbra is null)
         {
@@ -364,22 +410,20 @@ public sealed unsafe class NpcController : IDisposable
                 _penumbraWarned       = false;
             }
             else
+            {
                 error = msg;
-
-            _chat?.Print(ok
-                ? $"[SmartNpc] 已把她挂进 Penumbra 分组「{name}」：{msg}"
-                : $"[SmartNpc] 挂分组失败：{msg}");
+                _chat?.Print($"[SmartNpc] 挂分组失败：{msg}");
+            }
             return ok;
         }
 
-        _chat?.Print($"[SmartNpc] 已记住分组「{name}」，召唤时自动挂上。");
         return true;
     }
 
     /// <summary>面板选「不挂分组」：清配置 + 她在场就解绑。</summary>
     public void ClearPenumbraAssignment(out string error)
     {
-        error = string.Empty;
+        if (!HasConfiguration(out error)) return;
 
         _config.PenumbraCollectionId   = Guid.Empty;
         _config.PenumbraCollectionName = string.Empty;
@@ -390,8 +434,8 @@ public sealed unsafe class NpcController : IDisposable
 
         if (_npc is { IsAlive: true } handle && _penumbra is not null)
         {
-            var (_, msg) = _penumbra.ClearObject(handle.ObjectIndex);
-            _chat?.Print($"[SmartNpc] Penumbra {msg}。");
+            var (ok, msg) = _penumbra.ClearObject(handle.ObjectIndex);
+            if (!ok) error = msg;
         }
     }
 
@@ -641,7 +685,7 @@ public sealed unsafe class NpcController : IDisposable
     /// <summary>设置待机动作（0 = 回游戏默认待机）。记住选择 + 她在场立刻生效。</summary>
     public bool SetIdleEmote(int rowId, string name, out string error)
     {
-        error = string.Empty;
+        if (!HasConfiguration(out error)) return false;
 
         var choice = rowId == 0 ? null : GetIdleEmotes().FirstOrDefault(c => c.EmoteRowId == rowId);
         if (rowId != 0 && choice is null)
@@ -662,36 +706,28 @@ public sealed unsafe class NpcController : IDisposable
         return true;
     }
 
-    /// <summary>套用一份 Glamourer 设计，并记住选择。</summary>
+    internal DesignResult? LastDesign { get; private set; }
+
+    internal void RefreshDesigns() => _glamourer?.RefreshDesigns();
+
+    /// <summary>未召唤时预选。在场时先读取并检查写入结果，失败保留原配置。</summary>
     public bool ApplyDesign(Guid id, string name, out string error)
     {
-        error = string.Empty;
+        if (!HasConfiguration(out error)) return false;
 
-        if (!HasNpc || _appearance is null)
-        {
-            error = "先召唤她。";
-            return false;
-        }
+        if (id == Guid.Empty && HasNpc)
+            ApplyAppearanceFromPlayer();
 
-        if (_glamourer is null)
+        LastDesign = DesignResult.Apply(id, name, HasNpc, _glamourer, _appearance);
+        LastDesign.Report(_chat, 0);
+        if (LastDesign.Failed)
         {
-            error = "Glamourer 桥接不可用。";
-            return false;
-        }
-
-        var design = _glamourer.ResolveDesign(id);
-        if (design is null)
-        {
-            error = string.IsNullOrEmpty(_glamourer.LastError) ? "这个设计读不出来。" : _glamourer.LastError;
+            error = LastDesign.Detail;
             return false;
         }
 
         _config.GlamourerDesignId = id;
         SaveConfig();
-
-        _appearance.ApplyDesign(design);
-        _log.Information("[SmartNpc] 已套用 Glamourer 设计「{0}」。", name);
-        _chat?.Print($"[SmartNpc] 换上了「{name}」。");
         return true;
     }
 
@@ -717,27 +753,36 @@ public sealed unsafe class NpcController : IDisposable
     private void ApplyConfiguredDesign()
     {
         var id = _config?.GlamourerDesignId ?? Guid.Empty;
-        if (id == Guid.Empty || _glamourer is null)
-            return;
-
-        var design = _glamourer.ResolveDesign(id);
-        if (design is null || _appearance is null)
-            return;
-
-        _appearance.ApplyDesign(design);
+        LastDesign = id == Guid.Empty ? null
+            : DesignResult.Apply(id, string.Empty, HasNpc, _glamourer, _appearance) with { Announce = false };
     }
 
     /// <summary>把设置窗口里的配置推给各个运行模块（即时生效，不需重新召唤）。</summary>
     public void ApplySettings(Configuration config)
     {
+        SettingsChanged = false;
+        var settings = config.ForActor();
+        // 副槽位可以独立召唤，不能等主演员出现后才初始化共享设置。
+        Core.NpcEnvironment.HourOverride = config.EorzeaHourOverride;
+        Core.NpcEnvironment.DayPhaseSource = config.DayPhaseSource == 1 ? 1 : 0;
+        NpcTargetable.FallbackEnabled = config.TargetClickFallback;
+        Core.VoiceTuning.Enabled = settings.Voice.Enabled;
+        Core.VoiceTuning.PresetId = settings.Voice.Preset;
+        Core.VoiceTuning.LineId = settings.Voice.Line;
+        Core.BalloonTuning.Enabled = settings.Balloon.Enabled;
+        Core.BalloonTuning.Seconds = settings.Balloon.Seconds;
+        Core.NpcGesture.ChancePercent = settings.Animation.ActionChance * 100f;
+        Core.NpcGesture.MinGapSeconds = config.GestureMinGapSeconds;
         if (_motion is not null)
         {
             // 速度分级。⚠️ 动画播放速度的分母（ReferenceWalkSpeed / ReferenceRunSpeed）
             // 必须和这两个值一致，否则会出现"脚在倒着走"。
-            _motion.SpeedScale       = config.SpeedScale;
+            _motion.Configure(settings, _animator?.HasJumpAnim == true, config.MirrorPlayerJump);
+            _motion.AvoidNpcs = config.AvoidNpcs;
+            _motion.AvoidPlayer = config.AvoidPlayer;
             _motion.TeleportDistance = config.TeleportDistance;
+            _motion.FollowHeightLimit = config.FollowHeightLimit;
             _motion.TeleportHeight   = config.TeleportHeight;   // 高差瞬移阈值（面板可调）
-            _motion.AvoidanceEnabled = config.AvoidanceEnabled;   // 墙体避障（v0.17.3 接活）
 
             // v0.18.2：卡住多久强制瞬移到玩家身边（0 = 关闭兜底）。
             _motion.StuckTeleportSeconds = config.StuckTeleportSeconds;
@@ -747,57 +792,39 @@ public sealed unsafe class NpcController : IDisposable
             _motion.DetourCooldown = config.DetourCooldown;
 
             // v0.18.4：跟随强度（引力）+ 出生点式瞬移落点。
-            _motion.FollowStrength    = config.FollowStrength;
-            _motion.WalkLagDistance   = config.WalkDistance;
+
             _motion.SpawnOffsetBehind = config.SpawnOffsetBehind;
             _motion.SpawnOffsetSide   = config.SpawnOffsetSide;
 
-            // v0.17.13：没有跳跃动画就不许跳（宁撞墙也不飞而无骨）。
-            _motion.JumpEnabled = _animator?.HasJumpAnim ?? false;
         }
 
 
         if (_brain is not null)
         {
-            _brain.AutoChatter     = BrainTuning.AutoChatter;
-            _brain.MinIdleSeconds  = BrainTuning.MinIdleSeconds;
-            _brain.MaxIdleSeconds  = BrainTuning.MaxIdleSeconds;
-            _brain.ShowInChat      = BrainTuning.ShowInChat;
+            _brain.AvoidRepeatedLines = config.AvoidRepeatedLines;
+            _brain.AutoChatter     = config.AutoChatter;
+            _brain.MinIdleSeconds  = config.MinIdleSeconds;
+            _brain.MaxIdleSeconds  = config.MaxIdleSeconds;
 
             // v0.18.45：气泡/台词用的名字 —— 配置名留空回退"她"，不把空串塞进台词前缀。
-            var shownName = Core.NpcNaming.EffectiveName(config.NpcName, "她");
+            var shownName = Core.NpcNaming.EffectiveName(settings.Name, "她");
             if (_brain.Name != shownName)
                 _brain.Name = shownName;
 
-            // v0.18.37 说话配音（真正的角色语音）：可变静态值，改完立刻生效（不等重新召唤）。
-            Core.VoiceTuning.Enabled  = config.VoiceEnabled;
-            Core.VoiceTuning.PresetId = Math.Clamp(config.VoicePresetId, 0, 255);
-            Core.VoiceTuning.LineId   = Math.Clamp(config.VoiceLineId, 0, 9999);
-
-            // v0.18.49 头顶气泡（同样是改完立刻生效：不必等她说下一句）。
-            Core.BalloonTuning.Enabled = config.BalloonEnabled;
-            Core.BalloonTuning.Seconds = Math.Clamp(config.BalloonSeconds, 0.5f, 30f);
-
-            // v0.18.50 玩家称谓（替换台词里的 {{称谓}}）。留空 = NpcLines 里的默认「主人」。
             _brain.PlayerTitle = string.IsNullOrWhiteSpace(config.PlayerTitle)
                 ? Core.NpcLines.DefaultTitle
                 : config.PlayerTitle.Trim();
 
-            // v0.18.50 艾时校准旋钮（-1 = 跟着游戏内时间自动算）。
-            Core.NpcEnvironment.HourOverride = config.EorzeaHourOverride;
-
             // ── v0.18.51 ──
             // 台词节奏：两句之间的全局最短间隔（0 = 不冷却）。
-            _brain.LineCooldownSeconds = Math.Max(0f, config.LineCooldownSeconds);
-
-            // 动作密度：命中概率 + 最小间隔。
-            Core.NpcGesture.ChancePercent = Math.Clamp(config.GestureChancePercent, 0f, 100f);
-            Core.NpcGesture.MinGapSeconds = Math.Max(0f, config.GestureMinGapSeconds);
-
-            // v0.18.53 说话开合（口型层，见 NpcAnimator.UpdateLipSync）
+            _brain.LineCooldownSeconds = settings.Dialogue.Minimum;
+            _brain.LineCooldownMaxSeconds = settings.Dialogue.Maximum;
             if (_animator is not null)
             {
-                _animator.LipSyncEnabled = config.LipSyncEnabled;
+                _animator.LipSyncEnabled = settings.Animation.LipSync;
+                _animator.RestoreAutoWalkTimeline(config.WalkTimelineId);
+                _animator.WalkSpeedScale = config.WalkSpeedScale;
+                _animator.TurnPlaybackSpeed = config.TurnPlaybackSpeed;
                 _animator.LipFlapSeconds = Math.Clamp(config.LipFlapSeconds, 0.05f, 0.6f);
 
                 // v0.18.57/58 可选待机姿势 + 自动随机：姿势只在"配置变了"时推 ——
@@ -808,7 +835,7 @@ public sealed unsafe class NpcController : IDisposable
 
                 // v0.18.66：闲聊距离池的「贴身」档阈值接「贴近触发距离」（原 NpcBrain 硬编码 2.2f，
                 // 面板滑条管不到闲聊台词 —— 用户实测"贴近触发距离失效"的主因）。
-                _brain.NearChatDistance = Math.Clamp(config.CloseTouchDistance, 0.3f, 8f);
+                _brain.NearChatDistance = Math.Clamp(config.CloseTouchDistance, 0.05f, 8f);
                 var idleRow = Math.Clamp(config.IdleEmoteRowId, 0, ushort.MaxValue);
                 if (idleRow != _lastPushedIdleRow || config.IdleAutoRandom != _lastPushedIdleAuto)
                 {
@@ -820,12 +847,6 @@ public sealed unsafe class NpcController : IDisposable
                     _lastPushedIdleAuto = config.IdleAutoRandom;
                 }
             }
-
-            // 时段来源：0 = 游戏内艾欧泽亚时间，1 = 现实本地时间。
-            Core.NpcEnvironment.DayPhaseSource = config.DayPhaseSource == 1 ? 1 : 0;
-
-            // v0.18.39 点击兜底开关。
-            NpcTargetable.FallbackEnabled = config.TargetClickFallback;
 
             // 配置里的人格才是权威（面板选过的、关游戏重开都还在）。
             if (Enum.IsDefined(typeof(NpcBrain.Persona), config.Persona)
@@ -865,31 +886,21 @@ public sealed unsafe class NpcController : IDisposable
         SubNpcs?.ApplySettings(config);
     }
 
-    /// <summary>人格 → 跟随距离的倍率（不是覆盖，用户设定的距离是基准）。</summary>
-    private static float FollowDistanceFor(NpcBrain.Persona persona, float configured)
-        => persona switch
-        {
-            NpcBrain.Persona.安静 => configured * 1.6f,
-            NpcBrain.Persona.弱气 => configured * 1.3f,   // v0.18.50：学者 → 弱气（怕贴太近，但比你以为的近）
-            NpcBrain.Persona.元气 => configured * 0.75f,
-            _                      => configured,
-        };
-
     /// <summary>把行为系统相关的配置推给 <see cref="NpcBehavior"/>。</summary>
     private void ApplyBehaviourSettings(Configuration config)
     {
         if (_behaviour is null)
             return;
 
-        _behaviour.Enabled          = BrainTuning.BehaviourEnabled;
-        if (_afkActive && _behaviour is not null)
-            _behaviour.Enabled = false;   // 挂机期间：面板改设置也不许恢复游荡/搭话
-        _behaviour.RunDistance     = BehaviourTuning.RunDistance;
-        _behaviour.WalkDistance    = BehaviourTuning.WalkDistance;
-        _behaviour.StrayDistance   = BehaviourTuning.StrayDistance;
+        _behaviour.Enabled = !_afk.Active && BrainTuning.BehaviourEnabled;
+        _behaviour.RunDistance     = config.RunDistance;
+        _behaviour.WalkDistance    = config.WalkDistance;
+        _behaviour.StrayDistance   = config.StrayDistance;
+        _behaviour.VerticalArriveDistance = config.VerticalArriveDistance;
+        _behaviour.SecondaryArriveDistance = config.SecondaryArriveDistance;
         _behaviour.ArriveDistance  = config.ArriveDistance;   // ⚠️ 之前读的是常量，配置项一直是死的
-        _behaviour.RoamRange       = config.RoamRange;
-        _behaviour.RoamMin         = config.RoamMin;   // ⚠️ 之前读的是常量，配置项一直是死的
+        _behaviour.RoamRange       = Math.Clamp(config.RoamRange, 1f, 30f);
+        _behaviour.RoamMin         = Math.Clamp(config.RoamMin, .5f, _behaviour.RoamRange - .5f);
         // 待机小动作的频率（v0.14.0）：这两个是"她有多爱动"最直接的旋钮，
         // 用户明确要留着，所以从常量改回读配置，常量只当兜底。
         var gestureMin = config.IdleGestureMin > 0 ? config.IdleGestureMin : BehaviourTuning.IdleGestureMin;
@@ -897,14 +908,11 @@ public sealed unsafe class NpcController : IDisposable
         _behaviour.IdleGestureMin  = gestureMin;
         _behaviour.IdleGestureMax  = MathF.Max(gestureMax, gestureMin + 1f);
         _behaviour.LookAroundAfter = config.LookAroundAfter;   // ⚠️ 之前读的是常量，配置项一直是死的
-        _behaviour.ChatTriggerIdle = BehaviourTuning.ChatTriggerIdle;
+        _behaviour.ChatTriggerIdle = config.ChatTriggerIdle;
 
-        // 人格也决定"她贴多近"—— 安静的人会跟你保持距离。
-        // ⚠️ 必须在这里算，而不是在 _brain 那段：那里的人格可能还没被改成配置里的值。
-        _behaviour.FollowBehind = FollowDistanceFor(
-            _brain?.CurrentPersona ?? NpcBrain.Persona.元气, config.FollowBehind);
-
-        _behaviour.FollowSide = config.SideOffset;
+        (_behaviour.FollowBehind, _behaviour.FollowSide) = config.FollowCenter();
+        _behaviour.FollowRadius = config.FollowRadius;
+        _behaviour.AvoidPlayer = config.AvoidPlayer;
 
         // v0.17.6：跟随触发距离（面板可调）+ 开关B的行为层入口。
         _behaviour.FollowAgainDistance = config.FollowAgainDistance;
@@ -931,16 +939,11 @@ public sealed unsafe class NpcController : IDisposable
     private bool _autoSummonArmed = true;
 
     // ── v0.18.69.21 挂机模式 ──
-    private bool _afkActive;                 // 当前是否处于挂机（她坐着、静音）
-    private float _afkIdleSeconds;           // 玩家无操作累计秒数
-    private Vector3 _afkLastPos;             // 上一帧玩家位置（位移 = 有操作）
+    private readonly NpcAfkRest _afk = new();
+    private Vector3 _afkLastPos;             // 最近一次达到唤醒阈值的玩家位置
     private bool _afkPosValid;
     private uint _afkLastCondBits;           // 上一帧玩家状态位快照（变化 = 有操作）
     private ushort _afkSeenEmoteId;          // 上次见过的玩家表情（新表情 = 有操作）
-    private bool _afkBehaviourWasEnabled = true;
-    private ushort _afkSitRow;               // 「坐下」表情行号（进入时解析）
-    private ushort _afkSitLoop;              // 「坐下」循环段时间轴
-    private float _afkReassert;              // 坐姿自愈重试节流
 
     /// <summary>挂机检测要盯的玩家状态：任何一个翻转都算"有操作"。</summary>
     private static readonly ConditionFlag[] AfkWatchFlags =
@@ -966,25 +969,36 @@ public sealed unsafe class NpcController : IDisposable
             return;
         }
 
+        // 插件初始化失败时，指令仍可用。先确认服务已就绪再创建原生对象。
+        if (_data is null || _config is null)
+        {
+            _log.Warning("[SmartNpc] 召唤失败：配置或游戏数据尚未就绪。");
+            if (announce) _chat?.PrintError("[SmartNpc] 配置或游戏数据尚未就绪。");
+            return;
+        }
+
         _respawnTimer = 0f;   // 任何一次召唤都取消等待中的自动重召唤
         ResetAfkState();      // 重新召唤：挂机状态清零，重新计时
+        _playerGait.Reset();
 
         if (!NpcFactory.TrySpawn(false, out var handle, out var error))
         {
             _log.Error("[SmartNpc] 创建失败：{0}", error);
             if (announce)
-                _chat?.PrintError($"[SmartNpc] 创建失败：{error}");
+                NpcFeedback.CreationFailed(_chat, 0, error);
             Diag?.Write(BuildDiagnostics("召唤失败：" + error));
             return;
         }
 
         _npc        = handle;
+        _slappyCompatibility = NpcSlappyCompatibility.Missing("等待绘制对象");
+        _slappyProbeTimer = 0f;
         _appearance = new NpcAppearance(_log);
         _motion     = new NpcMotion();
         _animator   = new NpcAnimator(_log, _data);
         _animator.Diag = _diag;   // v0.18.64：姿势管线关键行落盘（重召唤时 Diag 可能早已赋值）
         _lastPushedIdleRow = -1;   // 新动画层，配置姿势必须重新推一遍（v0.18.58）
-        _brain      = new NpcBrain(_log, _chat, _animator);
+        _brain      = new NpcBrain(_log, _animator);
         _behaviour  = new NpcBehavior(_log);
 
         // v0.17.8：避障卡住时的跳跃 → 动画层播跳跃时间轴。
@@ -1009,8 +1023,6 @@ public sealed unsafe class NpcController : IDisposable
             var (ok, msg) = _penumbra.AssignToObject(handle.ObjectIndex, penumbraId);
             Core.PenumbraBridge.Trace(
                 $"召唤 索引={handle.ObjectIndex} 挂「{_config?.PenumbraCollectionName ?? penumbraId.ToString("N")}」({penumbraId:N}) → {(ok ? "成功" : "失败：" + msg)}");
-            if (!ok)
-                _chat?.Print($"[SmartNpc] Penumbra 分组挂载失败：{msg}");
             _penumbraAssignedOnce = ok;
             _penumbraCheckTimer   = 0f;   // 召唤后下一帧就回读一次，确认 Penumbra 真的认了
             _penumbraLastSig      = ok ? "ok" : string.Empty;
@@ -1048,7 +1060,7 @@ public sealed unsafe class NpcController : IDisposable
             var px = at.X - fwd.X * cfg.SpawnOffsetBehind + right.X * cfg.SpawnOffsetSide;
             var pz = at.Z - fwd.Z * cfg.SpawnOffsetBehind + right.Z * cfg.SpawnOffsetSide;
 
-            var py = NpcGround.Resolve(px, pz, at.Y, anchorToTarget: true);
+            var py = NpcGround.Resolve(px, pz, at.Y);
             if (!float.IsFinite(py) || MathF.Abs(py - at.Y) > 6f)
                 py = at.Y;
 
@@ -1103,7 +1115,7 @@ public sealed unsafe class NpcController : IDisposable
         NpcTargetable.Apply(
             (GameObject*)handle.Address,
             player is not null && player.Address != nint.Zero ? (GameObject*)player.Address : null,
-            _config?.TargetableByPlayer ?? true,
+            IsTargetableByPlayer(_config?.TargetableByPlayer ?? true),
             forceTrace: true,
             ourIndex: handle.ObjectIndex);
 
@@ -1112,15 +1124,13 @@ public sealed unsafe class NpcController : IDisposable
             NpcVoice.ApplyPreset((Character*)handle.Address, VoiceTuning.PresetId);
 
         EnsureNpcName("点亮前");   // v0.18.69.30：点亮（EnableDraw）前最后确认一次名字在位
-
-        if (announce)
-            _chat?.Print("[SmartNpc] 她正在走过来……");
     }
 
     public void Dismiss()
     {
         _respawnTimer = 0f;   // 手动送走：绝不能被自动重召唤"复活"
         ResetAfkState();
+        _playerGait.Reset();
         _framework?.Update -= OnFrameworkUpdate;
 
         if (_npc is { } handle && handle.IsAlive)
@@ -1140,12 +1150,15 @@ public sealed unsafe class NpcController : IDisposable
 
             NpcFactory.Despawn(handle);
             _log.Information("[SmartNpc] 已销毁 NPC。");
-            _chat?.Print("[SmartNpc] 她离开了。");
         }
 
         _npc        = null;
+        _slappyCompatibility = NpcSlappyCompatibility.Missing("尚未召唤");
+        _slappyProbeTimer = 0f;
         _spawnDraw  = null;
         _appearance = null;
+        LastDesign  = null;
+        _motion?.Reset();
         _motion     = null;
         _animator   = null;
         _brain      = null;
@@ -1163,6 +1176,8 @@ public sealed unsafe class NpcController : IDisposable
         if (_npc is null || _appearance is null || _objectTable?.LocalPlayer is not { } player)
             return;
 
+        if (player.Address == nint.Zero) return;
+        LastDesign = null;
         var (customize, equipment) = NpcAppearance.CopyFromPlayer((FFXIVClientStructs.FFXIV.Client.Game.Character.Character*)player.Address);
         _appearance.Apply(customize, equipment);
         _log.Information("[SmartNpc] 已套用玩家外观。");
@@ -1174,22 +1189,21 @@ public sealed unsafe class NpcController : IDisposable
         if (_npc is null || _appearance is null)
             return;
 
+        LastDesign = null;
         _appearance.Apply(NpcAppearance.DefaultCustomize(), new byte[NpcAppearance.EquipmentLength]);
         _log.Information("[SmartNpc] 已重置为默认体型与裸装。");
     }
 
     public void SetPersona(string persona)
     {
-        if (!Enum.TryParse<NpcBrain.Persona>(persona, out var parsed))
+        if (!Enum.TryParse<NpcBrain.Persona>(persona, out var parsed) || !Enum.IsDefined(parsed))
         {
             _log.Information("[SmartNpc] 未知人格：{0}（可选：安静 / 元气 / 傲娇 / 弱气）", persona);
             return;
         }
 
-        if (_brain is null)
-            return;
-
-        _brain.SetPersona(parsed);
+        // 未召唤时也允许预设性格，只有在场时才播放开场白。
+        _brain?.SetPersona(parsed);
 
         // ⚠️ 必须把选择写回配置。以前只改脑子、不写配置，
         // 于是界面上那个勾永远停在旧的那一项 —— 用户点谁都像"选不上"。
@@ -1201,7 +1215,7 @@ public sealed unsafe class NpcController : IDisposable
 
         // 人格换了，跟随距离跟着变（安静的人会跟你保持距离）。
         if (_behaviour is not null && _config is not null)
-            _behaviour.FollowBehind = FollowDistanceFor(parsed, _config.FollowBehind);
+            (_behaviour.FollowBehind, _behaviour.FollowSide) = _config.FollowCenter();
     }
 
     /// <summary>打开控制面板（供指令与右键菜单调用）。</summary>
@@ -1240,33 +1254,37 @@ public sealed unsafe class NpcController : IDisposable
     /// 面板「试说一句」（v0.18.50）：不挑时机、不看开关，立刻说一句指定类别的台词。
     /// 主要用于听感校对 —— 不用等到真的下雨 / 真的进战斗才知道她会说啥。
     /// </summary>
-    public void TrySpeak(Core.TryTopic topic)
-    {
-        if (_brain is null)
-        {
-            _chat?.Print("[SmartNpc] 她还没出现。");
-            return;
-        }
+    public void TrySpeak(TryTopic topic) => InteractionBrain?.TrySpeak(topic);
 
-        switch (topic)
-        {
-            case Core.TryTopic.天气:   _brain.ForceSample(Core.NpcEnvironment.Weather); break;
-            case Core.TryTopic.时段:   _brain.ForceSample(Core.NpcEnvironment.Phase); break;
-            case Core.TryTopic.战斗:   _brain.ForceSample(Core.NpcLines.Combat.进入); break;
-            case Core.TryTopic.被选中: _brain.ForceSample(Core.NpcLines.Touch.被选中); break;
-            case Core.TryTopic.关心:   _brain.ForceSample(Core.NpcLines.Touch.受伤关心); break;
-            case Core.TryTopic.称赞:   _brain.ForceSample(Core.NpcLines.Touch.战斗称赞); break;
-        }
+    internal NpcBrain? InteractionBrain
+        => HasNpc && _spawnDraw == null && _invalidFrames == 0 ? _brain : null;
+
+    // 互动与移动必须来自同一个在场实例。点击时再解析一次，防止重召后复用地址。
+    internal (NpcBrain? Brain, NpcMotion? Motion) InteractionAt(nint address)
+    {
+        if (address == 0 || CombatTargetingBlocked) return default;
+        if (address == NpcAddress) return (InteractionBrain, _motion);
+        if (SubNpcs is { } manager)
+            for (int slot = 0; slot < Configuration.SubNpcSlotCount; slot++)
+                if (address == manager.NpcAddressOf(slot))
+                    return (manager.InteractionBrain(slot), manager.MotionOf(slot));
+        return default;
+    }
+
+    internal string SelectMainNpc()
+    {
+        if (CombatTargetingBlocked) return "战斗中已禁选 SNPC";
+        if (_npc is not { IsAlive: true } npc || _invalidFrames != 0) return "NPC 不在场";
+        var objects = ClientObjectManager.Instance();
+        var current = objects == null ? null : objects->GetObjectByIndex(npc.ObjectIndex);
+        return (nint)current == npc.Address ? NpcTargetable.SelectNow(&current->GameObject) : "NPC 不在场";
     }
 
     /// <summary>打个招呼：随机挑一句开场白 + 一个动作。</summary>
     public void Greet()
     {
         if (!HasNpc || _brain is null)
-        {
-            _chat?.Print("[SmartNpc] 她还没出现。");
             return;
-        }
 
         _brain.Greet();
     }
@@ -1303,10 +1321,7 @@ public sealed unsafe class NpcController : IDisposable
     private void Ask(Core.NpcLines.Ask topic)
     {
         if (!HasNpc || _brain is null)
-        {
-            _chat?.Print("[SmartNpc] 她还没出现。");
             return;
-        }
 
         _brain.OnAsk(topic);
     }
@@ -1357,6 +1372,7 @@ public sealed unsafe class NpcController : IDisposable
               .AppendLine();
             sb.Append("  点击兜底｜接管 ").Append(NpcTargetable.FallbackHits)
               .Append(" 次｜最近：").AppendLine(NpcTargetable.FallbackLast);
+            sb.Append("  Slappy｜").AppendLine(_slappyCompatibility.Summary);
         }
         else
         {
@@ -1366,9 +1382,13 @@ public sealed unsafe class NpcController : IDisposable
         if (_motion is not null)
             sb.Append("移动：姿态=").Append(_motion.CurrentGait)
               .Append(" 移动中=").Append(_motion.IsMoving)
+              .Append(" 外部接管=").Append(_motion.ExternallyMoved ? "是" : "否")
+              .Append("（").Append(_motion.ExternalControlReason).Append('）')
+              .Append(" 碰撞采样失败=").Append(_motion.CollisionFailed)
+              .Append(" 动画=").Append(_animator?.ControlSummary)
               .Append(" 速度=").Append(_motion.CurrentSpeed.ToString("0.00"))
-              .Append("（玩家 ").Append(_playerSpeed.ToString("0.0"))
-              .Append(" × 倍率 ").Append(Core.MotionTuning.WalkSpeedScale.ToString("0.0"))
+              .Append("（玩家 ").Append(_playerGait.Speed.ToString("0.0"))
+              .Append(" × 倍率 ").Append(_motion.SpeedScale.ToString("0.0"))
               .Append("）")
               .Append(" 朝向=").Append(_motion.CurrentRotation.ToString("0.00"))
               .Append(" 贴地Y=").AppendLine(_npc is null ? "—"
@@ -1395,7 +1415,7 @@ public sealed unsafe class NpcController : IDisposable
               .Append("~").Append(_behaviour.RoamRange.ToString("0.0"))
               .AppendLine(" 米");
 
-        sb.Append("玩家速度=").Append(_playerSpeed.ToString("0.00")).AppendLine(" 米/秒");
+        sb.Append("玩家速度=").Append(_playerGait.Speed.ToString("0.00")).AppendLine(" 米/秒");
 
         if (_animator is not null)
         {
@@ -1426,7 +1446,7 @@ public sealed unsafe class NpcController : IDisposable
     /// <summary>给设置面板用：当前玩家速度、她的速度与姿态（纯读取，不改状态）。</summary>
     public void DescribeSpeed(out float playerSpeed, out float herSpeed, out string gait)
     {
-        playerSpeed = _playerSpeed;
+        playerSpeed = _playerGait.Speed;
         herSpeed    = _motion?.CurrentSpeed ?? 0f;
         gait        = _motion?.CurrentGait.ToString() ?? "（无）";
     }
@@ -1454,15 +1474,11 @@ public sealed unsafe class NpcController : IDisposable
     // 超时进入：她坐下（姿势同款两段式）+ 全部自动台词静默 + 行为系统停摆（不游荡不搭话）。
     // 退出：玩家一动立刻起身，一切恢复。
 
-    /// <summary>每帧推进挂机检测。playerPos = 玩家当前位置。</summary>
-    private void TickAfkMode(Vector3 playerPos, float delta)
+    // 以最近一次有效位移为基准。低速或高帧率移动也能累计跨过 5 厘米。
+    private bool SamplePlayerActivity(Vector3 playerPos, nint playerAddress)
     {
-        var activity = false;
-
-        // 1) 位置：位移超过 5cm 算操作
-        if (_afkPosValid && Vector3.DistanceSquared(playerPos, _afkLastPos) > 0.0025f)
-            activity = true;
-        _afkLastPos  = playerPos;
+        var activity = !_afkPosValid || Vector3.DistanceSquared(playerPos, _afkLastPos) > .0025f;
+        if (activity) _afkLastPos = playerPos;
         _afkPosValid = true;
 
         // 2) 状态位：战斗/骑乘/采集/事件等任一翻转算操作
@@ -1479,131 +1495,24 @@ public sealed unsafe class NpcController : IDisposable
             }
         }
 
-        // 3) 玩家表情：Character+0x630 EmoteController+0x14 EmoteId（与表情回应同源）
-        var player = _objectTable?.LocalPlayer;
-        if (player is not null && player.Address != nint.Zero)
+        // 表情结束也要记下零值，下一次重复同一表情仍应唤醒。
+        try
         {
-            try
-            {
-                var emoteId = ((Character*)player.Address)->EmoteController.EmoteId;
-                if (emoteId != 0 && emoteId != _afkSeenEmoteId)
-                {
-                    _afkSeenEmoteId = emoteId;
-                    activity = true;
-                }
-            }
-            catch { /* 偏移异常时忽略表情源，位置/状态位仍在 */ }
+            var emote = ((Character*)playerAddress)->EmoteController.EmoteId;
+            if (emote != 0 && emote != _afkSeenEmoteId) activity = true;
+            _afkSeenEmoteId = emote;
         }
-
-        if (activity)
-        {
-            _afkIdleSeconds = 0f;
-            if (_afkActive)
-                ExitAfk("玩家恢复操作");
-            return;
-        }
-
-        if (_afkActive)
-        {
-            // 自愈：坐姿被任何原因顶掉（移动接管/模型重建/表情槽被占）就重新坐下。
-            // ⚠️ v0.18.69.21：判据用 PoseLoopActive（循环基底真非零）而不是
-            // AfkSitActive（自设标志，外力清坐姿后它仍是 true → 自愈永远不触发，
-            // 表现就是用户看到的"站起来之后没有任何动作"）。
-            _afkReassert -= delta;
-            if (_afkReassert <= 0f)
-            {
-                _afkReassert = 2f;
-                if (_animator is not null && _afkSitRow != 0
-                    && !_animator.PoseLoopActive && !_animator.IsWalking)
-                {
-                    _log.Information("[SmartNpc] 挂机坐姿丢失，重新坐下。");
-                    _animator.EnterAfkSit(_afkSitRow, _afkSitLoop);
-                }
-            }
-            return;
-        }
-
-        if (!(_config?.AfkModeEnabled ?? false) || !HasNpc || player is null)
-            return;
-
-        _afkIdleSeconds += delta;
-        if (_afkIdleSeconds >= (_config?.AfkTimeoutSeconds ?? 300f))
-            EnterAfk();
+        catch { /* 读取失败时仍用位移和状态判断。 */ }
+        return activity;
     }
 
     private void EnterAfk()
     {
-        _afkActive = true;
-        _afkReassert = 3f;
-
-        // 1) 台词全静默：切掉正在说的 + 关自动闲聊/配动作（NpcBrain 内建开关）
-        _brain?.CancelSpeaking();
-        if (_brain is not null)
-            _brain.SuppressGestureAndChatter = true;
-
-        // 2) 行为停摆：不游荡、不搭话、不做闲置小动作（Enabled=false 退回纯跟随，
-        //    玩家没动 = 她原地站着 = 正好坐下）
-        if (_behaviour is not null)
-        {
-            _afkBehaviourWasEnabled = _behaviour.Enabled;
-            _behaviour.Enabled = false;
-        }
-
-        // 3) 坐下：解析「坐下到地上」表情行（用户指定动作用词；找不到再退「坐下」），
-        //    走姿势同款两段式
-        _afkSitRow = 0;
-        _afkSitLoop = 0;
-        if (_animator is not null)
-        {
-            var row = _animator.FindEmoteRow("坐下到地上", "地面坐下", "坐在地上", "坐下");
-            if (row != 0)
-            {
-                _afkSitRow  = row;
-                _afkSitLoop = _animator.EmoteLoopTimelineOf(row);
-                if (!_animator.EnterAfkSit(_afkSitRow, _afkSitLoop))
-                    _log.Warning("[SmartNpc] 挂机坐姿启动失败（冻结期/不在场），稍后自愈重试。");
-            }
-            else
-            {
-                _log.Warning("[SmartNpc] 挂机模式：表情表里没找到「坐下」，只静音不坐下。");
-            }
-        }
-
         _log.Information("[SmartNpc] 进入挂机模式（无操作 {0:F0} 秒）。", _config?.AfkTimeoutSeconds ?? 300f);
-        _chat?.Print($"[SmartNpc] 你已挂机，{_config?.NpcName ?? "她"} 坐下休息了（一动就会站起来）。");
         Diag?.Write(BuildDiagnostics("进入挂机模式"));
     }
 
-    private void ExitAfk(string reason)
-    {
-        _afkActive = false;
-        _afkIdleSeconds = 0f;
-
-        _brain?.CancelSpeaking();
-        if (_brain is not null)
-            _brain.SuppressGestureAndChatter = false;
-
-        if (_behaviour is not null)
-            _behaviour.Enabled = _afkBehaviourWasEnabled;
-
-        _animator?.ExitAfkSit();
-
-        _log.Information("[SmartNpc] 挂机结束（{0}）。", reason);
-        Diag?.Write(BuildDiagnostics("退出挂机模式：" + reason));
-    }
-
-    /// <summary>召唤/送走/换区：挂机状态整体清零（她重新计时，不会带着坐姿复活）。</summary>
-    private void ResetAfkState()
-    {
-        _afkActive      = false;
-        _afkIdleSeconds = 0f;
-        _afkPosValid    = false;
-        _afkSeenEmoteId = 0;
-        _afkSitRow      = 0;
-        _afkSitLoop     = 0;
-        _afkReassert    = 0f;
-        _animator?.ExitAfkSit();
-    }
+    private void ResetAfkState() => _afk.Reset(_behaviour);
 
     public void Emote(string name)
     {
@@ -1624,29 +1533,35 @@ public sealed unsafe class NpcController : IDisposable
         _log.Information("[SmartNpc] {0}｜实体 {1}｜区域 {2}", _npc, _npc.EntityId, _npc.TerritoryId);
         _log.Information("[SmartNpc] 行为：{0}", _behaviour?.Describe() ?? "（无）");
         _log.Information("[SmartNpc] 移动：{0}｜{1:0.00} 米/秒",
-                         _motion?.CurrentGait, _motion?.CurrentSpeed ?? 0f);
+                         _motion?.CurrentGait ?? Gait.站立, _motion?.CurrentSpeed ?? 0f);
+        _log.Information("[SmartNpc] Slappy：{0}｜外部接管={1}",
+                         _slappyCompatibility.Summary, _motion?.ExternallyMoved == true ? "是" : "否");
     }
 
     private void OnFrameworkUpdate(IFramework framework)
     {
+        try { UpdateActors(); }
+        finally { if (_delta > 0) _slappy?.Publish(_delta); }
+    }
+
+    private void UpdateActors()
+    {
         // 先算 delta，再更新 _lastTime —— 顺序反了 delta 就恒为 0。
-        var now = (float)_clock.Elapsed.TotalSeconds;
-        _delta    = Math.Clamp(now - _lastTime, 0f, 0.25f);
+        var now = _clock.Elapsed.TotalSeconds;
+        _delta    = (float)Math.Clamp(now - _lastTime, 0, 0.25);
         _lastTime = now;
 
         // ⚠️ 心跳必须先于任何 return —— 它要能证明"每帧回调到底有没有在跑"。
         // 没有 NPC 时也要写，否则"召唤没反应"和"插件根本没驱动"会混成一团。
+        if (_delta <= 0) return;
+        TickSave(FrameDelta);
         _frames++;
-        if (Diag is not null && _frames % 1800 == 0)
-            Diag.Write(BuildDiagnostics("周期心跳（每 1800 帧）"));
-
-        // ── 碰撞层探针（v0.18.28）──
-        // 脚印/轨迹路线（v0.18.22~27）已按用户裁决整体退役。
-        // 现在这里只做一件事：定期把 32 个 BGCollision 层位打一遍射线，
-        // 找出家具碰撞所在的层（命中明显高于地形 = 打在家具面上）。
-        // 找到后地面采样直接对家具层打专用射线 —— 就事论事，物理背书。
-        // 必须放在所有提前 return **之前**：她不在场时也要探测。
         var player0 = _objectTable?.LocalPlayer;
+
+        // 每帧重建整张 Guests 列表。Slappy 的接口是整批替换，且只接受
+        // 200–239 的本地演员索引。不要把 SmartNpc 的世界对象索引改写到
+        // GPose 区间，普通对象仍由姿势/位移探针接管。
+        _slappy?.BeginFrame();
         if (player0 is not null && player0.Address != nint.Zero)
             NpcMaskProbe.Tick(_delta, player0.Position);
 
@@ -1681,6 +1596,9 @@ public sealed unsafe class NpcController : IDisposable
             npcObjectPresent = guardObj is not null && (nint)guardObj == guardHandle.Address;
         }
 
+        if (Diag is not null && _frames % 1800 == 0 && (_npc is null || npcObjectPresent))
+            Diag.Write(BuildDiagnostics("周期心跳（每 1800 帧）"));
+
         if (_npc is { } npcHandle && npcHandle.IsAlive && npcHandle.Address != nint.Zero && npcObjectPresent)
         {
             var npcGo = (GameObject*)npcHandle.Address;
@@ -1688,22 +1606,11 @@ public sealed unsafe class NpcController : IDisposable
                 ? (GameObject*)player0.Address
                 : null;
 
-            NpcTargetable.Apply(npcGo, playerGo, _config?.TargetableByPlayer ?? true,
+            NpcTargetable.Apply(npcGo, playerGo, IsTargetableByPlayer(_config?.TargetableByPlayer ?? true),
                                 ourIndex: npcHandle.ObjectIndex);
 
-            // v0.18.39 点击兜底：游戏认出"鼠标在她身上"却没把她设成硬目标时，
-            // 我们替它把这一下接上（详见 NpcTargetable.TickClick 注释）。
-            // v0.18.69.23 四轮：副 NPC 一起参与 —— 左键沿只读一次，悬停谁就接管谁。
-            {
-                var clickList = stackalloc GameObject*[4];
-                var clickN = 0;
-                if (_config?.TargetableByPlayer ?? true)
-                    clickList[clickN++] = npcGo;
-                if (SubNpcs is not null)
-                    clickN += SubNpcs.FillTargetableList(clickList + clickN, 4 - clickN);
-                if (clickN > 0)
-                    NpcTargetable.TickClick(clickList, clickN);
-            }
+            if (CombatTargetingBlocked)
+                NpcTargetable.ReleaseSelection(Plugin.TargetManager, npcHandle.Address);
 
             // v0.18.41 根因取证：记录「选中她 → 被游戏自动取消」的瞬间状态（纯日志）
             NpcTargetable.TraceDeselect(npcGo);
@@ -1761,7 +1668,53 @@ public sealed unsafe class NpcController : IDisposable
         // ── 副 NPC 每帧驱动（v0.18.69.22）──
         // ⚠️ 必须放在主 NPC 的所有提前 return 之前：主 NPC 不在场 / 点亮中 / 判死帧，
         // 副 NPC 都要照常被驱动，否则主 NPC 一送走副 NPC 就全部僵住。
-        SubNpcs?.Tick(FrameDelta);
+        float? mirrorJump = null;
+        _npcGroup.Clear();
+        var playerActive = true;
+        // 共享输入必须先于任一槽位驱动。只有副 NPC 在场时也要刷新家具。
+        if (player0 is not null && player0.Address != nint.Zero && _objectTable is not null
+            && (npcObjectPresent || SubNpcs?.HasLiveActor == true))
+        {
+            _slappy?.Sample(FrameDelta);
+            _slappy?.SampleLeader(player0.Address);
+            NpcFactory.LocalPlayerAddress = player0.Address;
+            var pos = player0.Position;
+            NpcHousing.Tick(FrameDelta, _objectTable, pos, _npc?.Address ?? 0);
+            var zone = _clientState?.TerritoryType ?? 0;
+            _playerGait.Sample(pos, FrameDelta, zone);
+            playerActive = SamplePlayerActivity(pos, player0.Address);
+            // 所有槽在移动前取同一份位置，避免把先更新的副 NPC 当成已经多走一帧。
+            if (SubNpcs is { HasLiveActor: true } companions)
+            {
+                if (npcObjectPresent && _motion != null && _spawnDraw == null
+                    && _lastTerritory == zone && _npc is { } leader && leader.Address != player0.Address)
+                    _npcGroup.Add(0, _motion, NpcMotion.ToNumerics(((GameObject*)leader.Address)->Position));
+                companions.CollectPositions(_npcGroup, player0.Address, zone);
+            }
+            if ((npcObjectPresent && _motion is { FollowEnabled: true, MirrorJumpEnabled: true })
+                || SubNpcs?.HasJumpFollower == true)
+                mirrorJump = _playerJump.Sample(zone, pos.Y, NpcGround.Resolve(pos.X, pos.Z, pos.Y),
+                    FrameDelta, _playerGait.RawSpeed, _condition?[ConditionFlag.Mounted] ?? false);
+            else
+                _playerJump.Reset();
+        }
+        else
+        {
+            _playerGait.Reset();
+            _playerJump.Reset();
+            _afkPosValid = false;
+        }
+        SubNpcs?.Tick(FrameDelta, mirrorJump, playerActive);
+
+        // 主副均完成当帧对象校验后，只采样一次鼠标。仅有副 NPC 也能响应。
+        var clickList = stackalloc GameObject*[1 + Configuration.SubNpcSlotCount];
+        var clickN = 0;
+        if (npcObjectPresent && _npc is { IsAlive: true } main
+            && IsTargetableByPlayer(_config?.TargetableByPlayer ?? true))
+            clickList[clickN++] = (GameObject*)main.Address;
+        if (SubNpcs != null)
+            clickN += SubNpcs.FillTargetableList(clickList + clickN, 1 + Configuration.SubNpcSlotCount - clickN);
+        NpcTargetable.TickClick(clickList, clickN);
 
         // ── 插件加载自动召唤（v0.18.69.20）──
         // 一次性武装：复用换区重召唤的 _respawnTimer 通道 —— 它天然满足全部约束：
@@ -1807,13 +1760,61 @@ public sealed unsafe class NpcController : IDisposable
             return;
 
         // 每帧把玩家地址喂给工厂：造人时的第③道闸要用它确认"拿到的不是玩家"。
+        // ⚠️⚠️ v0.17.7：每帧验证她真的还活着 —— 但必须用**游戏原生**的对象管理器。
+        //
+        // 血泪史：
+        //   · v0.17.5 之前不验证 → 换区后缓存地址变野指针，IsAlive 只查"地址非零"
+        //     照样 true → C0000005 崩了两回（crash-20261008180932 / 181414）。
+        //   · v0.17.6 改用 Dalamud 的 IObjectTable 验证 → **它查不到（或地址对不上）
+        //     我们自建的 EventNpc**，每帧都误判死亡 → 插件第一帧就停止驱动
+        //     → 她呆立原地、一秒后"消失了请重新召唤"（用户实测）。
+        //
+        // ClientObjectManager 是**创建她的同一张表**（NpcFactory.TrySpawn 用的就是它），
+        // GetObjectByIndex 与创建时同源，这才靠得住。
+        //
+        // 另外验证失败**不再立刻判死**：连续 60 帧（约 1 秒）都失败才算 ——
+        // 换区瞬间对象表会有短暂空窗，立即判死会把"能自愈的抖动"升级成"人没了"。
+        // 失败帧里不驱动、不碰任何指针，动画层保持冻结（防野指针写入）。
+        var com = ClientObjectManager.Instance();
+        var rawObj = com is null ? null : com->GetObjectByIndex(_npc.ObjectIndex);
+        if (rawObj is null || (nint)rawObj != _npc.Address)
+        {
+            _invalidFrames++;
+            _animator?.FreezeFor(2);
+
+            if (_invalidFrames > 60)
+            {
+                _log.Warning("[SmartNpc] NPC 对象已失效（换区或被游戏清理），已停止驱动，请重新召唤。");
+                _animator?.Silence();     // 只清托管状态，绝不碰原生字段
+                _appearance = null;
+                LastDesign  = null;
+                _motion?.Reset();
+                _motion     = null;
+                _animator   = null;
+                _brain      = null;
+                _behaviour  = null;
+                _spawnDraw  = null;
+                _npc        = null;
+                _slappyCompatibility = NpcSlappyCompatibility.Missing("对象已失效");
+                _slappyProbeTimer = 0f;
+                _invalidFrames = 0;
+                NpcHousing.Reset();   // 家具圆缓存一并清掉（v0.18.17）
+
+                // ⚠️ v0.17.8：自动重召唤 —— 每次换区都要手动点一次太麻烦（用户反馈）。
+                // 等区域加载稳定后在玩家身边重新出现。
+                ResetAfkState();   // 换区：挂机坐姿/静音一并清零，重新计时
+                if (_config?.AutoRespawnAfterZoneChange ?? true)
+                {
+                    _respawnTimer = Math.Clamp(_config?.AutoRespawnDelay ?? 3f, 1f, 15f);
+                }
+            }
+
+            return;
+        }
+
+        _invalidFrames = 0;
+
         NpcFactory.LocalPlayerAddress = player.Address;
-
-        // ── 住宅家具障碍层（v0.18.17，内部 0.5s 节流）──
-        // 扫描圈以玩家为心：出生点 / 瞬移落点都围绕玩家，提前覆盖。
-        // 放在点亮检查**之前** —— 点亮期间每帧提前 return，放后面会饿死扫描。
-        NpcHousing.Tick(_delta, _objectTable, player.Position, _npc?.Address ?? nint.Zero);
-
 
         // 推进「点亮绘制」的分帧状态机。
         if (_spawnDraw is not null && _npc is not null)
@@ -1844,7 +1845,7 @@ public sealed unsafe class NpcController : IDisposable
             NpcTargetable.Apply(
                 (GameObject*)_npc.Address,
                 player is not null && player.Address != nint.Zero ? (GameObject*)player.Address : null,
-                _config?.TargetableByPlayer ?? true,
+                IsTargetableByPlayer(_config?.TargetableByPlayer ?? true),
                 forceTrace: true,
                 ourIndex: _npc.ObjectIndex);
 
@@ -1861,97 +1862,34 @@ public sealed unsafe class NpcController : IDisposable
             if (ok)
             {
                 _log.Information("[SmartNpc] {0} {1}", _npc, message);
-                _chat?.Print($"[SmartNpc] {Core.NpcNaming.EffectiveName(_config?.NpcName, "她")}来了。");
             }
             else
             {
                 // ⚠️ 失败时**不销毁**：留着她，面板上的「抄玩家外观 / 重置为裸装」
                 // 还能再触发一次重建绘制，等于给一个不用重开游戏的重试入口。
                 _log.Error("[SmartNpc] {0} 点亮失败：{1}", _npc, message);
-                _chat?.PrintError($"[SmartNpc] 她没能出现：{message}。"
-                                  + "可在面板里试「抄玩家外观」或「重置为裸装」再点一次。");
+                NpcFeedback.DisplayFailed(_chat, message);
             }
 
             return;
         }
 
+        if (_npc is not { IsAlive: true } || _npc.Address != (nint)rawObj) return;
+
         var playerPos = player.Position;
 
         // ── 平移取证（v0.18.18）──
         // 放在点亮检查之后：点亮期间每帧提前 return，取证只需要"出现之后"的数据。
-        if (_slideTraceFrames > 0 && _npc is not null)
+        if (_slideTraceFrames > 0)
         {
             _slideTraceFrames--;
             TraceSlideFrame(300 - _slideTraceFrames);
         }
 
 
-        // ── 玩家实测速度 → 喂给移动层当基速 ──
-        // 指数平滑（0.85 / 0.15）：单帧位移噪声（被顶了一下、传送落地、
-        // 帧率抖动）不该让她的速度跟着抽搐。
-        var rawSpeed = 0f;
-        if (_hasPlayerPos)
-        {
-            var dxp = playerPos.X - _lastPlayerPos.X;
-            var dzp = playerPos.Z - _lastPlayerPos.Z;
-            rawSpeed = MathF.Sqrt(dxp * dxp + dzp * dzp) / MathF.Max(FrameDelta, 0.001f);
-        }
-
-        _hasPlayerPos = true;
-        _lastPlayerPos = playerPos;
-        _playerSpeed   = _playerSpeed * 0.85f + rawSpeed * 0.15f;
-
-        // v0.17.9：保留未平滑的瞬时速度 —— 打断动作判定用它。
-        // 平滑值起步要爬几百毫秒才过阈值，用户要的是"我一走她就断"。
-        _playerRawSpeed = rawSpeed;
-
-        // ── 玩家跳跃检测（v0.18.10：离地判定，修"上楼梯一直播起跳动作"）──
-        //
-        // v0.18.8 用垂直速度 >3 判跳 —— 跑步上楼梯/陡坡的垂直分速也有 3~4，
-        // 于是上楼时每隔 0.5s 就误触发一次跳跃（用户实测"上楼梯会一直播放
-        // 抽搐的起跳动作"）。
-        //
-        // 现在改成**离地判定**：跳跃的本质是"人离开地面"，爬坡永远贴地。
-        //   grounded = 脚底离地面 <0.15 米；airborne = >0.35 米（中间保持原状态防抖）。
-        //   触发 = 上一帧还在地面 + 这一帧离地 + 正在上升(vy>1.5)。
-        // 走出悬崖边缘（离地但没在上升）不会触发 —— 她不该跟着你跳崖。
-        if (_hasPlayerY && FrameDelta > 0f)
-        {
-            var playerVy    = (playerPos.Y - _lastPlayerY) / FrameDelta;
-            _playerVySmooth = _playerVySmooth * 0.5f + playerVy * 0.5f;
-
-            // 玩家脚下地面用只读探测（不写她的地面缓存，见 NpcGround.ProbeGround）
-            var pg       = NpcGround.ProbeGround(playerPos.X, playerPos.Z, playerPos.Y);
-            var height   = playerPos.Y - pg;
-            var airborne = height > 0.35f;
-            var grounded = height < 0.15f;
-
-            if (_motion is { JumpEnabled: true }
-                && !_motion.IsJumping
-                && _wasPlayerGrounded && airborne
-                && _playerVySmooth > 1.5f
-                && rawSpeed < 8f
-                && !(_condition?[ConditionFlag.Mounted] ?? false))
-            {
-                _motion.TriggerMirrorJump(playerVy);
-            }
-
-            if (grounded)      _wasPlayerGrounded = true;
-            else if (airborne) _wasPlayerGrounded = false;
-            // 中间地带保持原状态，防止贴地抖动时状态来回翻
-        }
-        _lastPlayerY = playerPos.Y;
-        _hasPlayerY  = true;
-
+        var territory = _clientState?.TerritoryType ?? 0;
         if (_motion is not null)
-            _motion.PlayerSpeed = _playerSpeed;
-
-        // ⚠️ v0.17.4：「移动中不做动作」在 brain 侧的执行信号。
-        // ⚠️ v0.17.15：信号改成**玩家是否在移动**——她在走/被铁律摁停时都算，
-        // "玩家在走还开口说话"就是打断循环的另一半。
-        if (_brain is not null)
-            _brain.SuppressGestureAndChatter =
-                (_config?.BlockGesturesWhileMoving ?? true) && _playerRawSpeed > 0.25f;
+            _motion.PlayerSpeed = _playerGait.Speed;
 
         // 玩家的朝向（站位要相对**玩家朝向**算，不能相对 NPC 自己——那会绕圈）。
         var playerRotation = ((GameObject*)player.Address)->Rotation;
@@ -1961,59 +1899,6 @@ public sealed unsafe class NpcController : IDisposable
         var toPlayer   = playerPos - here;
         var playerDist = new Vector3(toPlayer.X, 0f, toPlayer.Z).Length();
 
-        // ⚠️⚠️ v0.17.7：每帧验证她真的还活着 —— 但必须用**游戏原生**的对象管理器。
-        //
-        // 血泪史：
-        //   · v0.17.5 之前不验证 → 换区后缓存地址变野指针，IsAlive 只查"地址非零"
-        //     照样 true → C0000005 崩了两回（crash-20261008180932 / 181414）。
-        //   · v0.17.6 改用 Dalamud 的 IObjectTable 验证 → **它查不到（或地址对不上）
-        //     我们自建的 EventNpc**，每帧都误判死亡 → 插件第一帧就停止驱动
-        //     → 她呆立原地、一秒后"消失了请重新召唤"（用户实测）。
-        //
-        // ClientObjectManager 是**创建她的同一张表**（NpcFactory.TrySpawn 用的就是它），
-        // GetObjectByIndex 与创建时同源，这才靠得住。
-        //
-        // 另外验证失败**不再立刻判死**：连续 60 帧（约 1 秒）都失败才算 ——
-        // 换区瞬间对象表会有短暂空窗，立即判死会把"能自愈的抖动"升级成"人没了"。
-        // 失败帧里不驱动、不碰任何指针，动画层保持冻结（防野指针写入）。
-        var com = ClientObjectManager.Instance();
-        var rawObj = com is null ? null : com->GetObjectByIndex(_npc.ObjectIndex);
-        if (rawObj is null || (nint)rawObj != _npc.Address)
-        {
-            _invalidFrames++;
-            _animator?.FreezeFor(2);
-
-            if (_invalidFrames > 60)
-            {
-                _log.Warning("[SmartNpc] NPC 对象已失效（换区或被游戏清理），已停止驱动，请重新召唤。");
-                _animator?.Silence();     // 只清托管状态，绝不碰原生字段
-                _appearance = null;
-                _motion     = null;
-                _animator   = null;
-                _brain      = null;
-                _behaviour  = null;
-                _spawnDraw  = null;
-                _npc        = null;
-                _invalidFrames = 0;
-                NpcHousing.Reset();   // 家具圆缓存一并清掉（v0.18.17）
-                _chat?.Print("[SmartNpc] 她在换区时消失了。");
-
-                // ⚠️ v0.17.8：自动重召唤 —— 每次换区都要手动点一次太麻烦（用户反馈）。
-                // 等区域加载稳定后在玩家身边重新出现。
-                ResetAfkState();   // 换区：挂机坐姿/静音一并清零，重新计时
-                if (_config?.AutoRespawnAfterZoneChange ?? true)
-                {
-                    _respawnTimer = Math.Clamp(_config?.AutoRespawnDelay ?? 3f, 1f, 15f);
-                    _chat?.Print("[SmartNpc] 稍后她会自动跟过来。");
-                }
-            }
-
-            return;
-        }
-
-        _invalidFrames = 0;
-
-        // 每帧递减动画冻结计数（换区后进入的窗口期）。
         _animator?.TickFreeze();
 
         // 换区检测：她会被游戏搬到新区域，"玩家静止了多久"这个计时必须清零，
@@ -2023,7 +1908,6 @@ public sealed unsafe class NpcController : IDisposable
         // 之后从不更新，所以 `territory != _lastTerritory` 永远不成立，
         // 整个换区复位是死代码（这也是换区崩溃长期没被发现的原因之一）。
         // 现在直接用客户端状态的 TerritoryType。
-        var territory = _clientState?.TerritoryType ?? 0;
         if (_lastTerritory == 0)
         {
             _lastTerritory = territory;
@@ -2041,8 +1925,6 @@ public sealed unsafe class NpcController : IDisposable
             // ⚠️ 移动层与避障层也要复位：
             //   · 不清速度 → 换完区她带着上一段的速度继续冲；
             _motion?.Reset();
-            NpcGround.Reset();        // 上一张地图的地面高度不能拿来当参考
-                                      //（避障层已无状态，v0.18.0 起无需复位）
             NpcHousing.Reset();       // 上一张地图的家具圆在新地图上不存在（v0.18.17）
 
             // ⚠️ 崩溃主修：动画模块进入冻结窗口 ——
@@ -2050,14 +1932,46 @@ public sealed unsafe class NpcController : IDisposable
             // 全部只清托管记账、不写任何原生字段（见 NpcAnimator.Frozen）。
             // loading 期间游戏正在销毁重建角色，此时碰它的动画系统 = C0000005。
             _animator?.Silence();
-
-            _hasPlayerPos = false;
-            _playerSpeed  = 0f;
+            ResetAfkState();
 
             _log.Debug("[SmartNpc] 换区（#{0}），行为 / 移动状态已复位，动画冻结 2 秒。", territory);
 
             // 换区这一帧到此为止：对象表还不稳定，别继续驱动她。
             return;
+        }
+
+        // 地址和换区检查通过后推进重建，移动暂停时也要能完成或超时。
+        if (_appearance?.TickRebuild() is bool visibleHuman && LastDesign is { } design)
+            LastDesign = design.Complete(visibleHuman, _chat, 0);
+
+        // 只有有效且已点亮的角色可以在本帧进入演员列表。变装、换区和冻结期间暂停。
+        var share = _config?.OfferToSlappy() == true;
+        _slappyProbeTimer -= _delta;
+        if (_slappyProbeTimer <= 0f || share || _motion?.Actor.Selected == true)
+        {
+            _slappyProbeTimer = 0.5f;
+            _slappyCompatibility = _animator is { Frozen: false }
+                ? NpcSlappyCompatibilityProbe.Check(_npc)
+                : NpcSlappyCompatibility.Missing("等待换区完成");
+        }
+        if (share)
+            _slappy?.Offer(0, rawObj->ObjectIndex, _npc.Address, _objectTable, _slappyCompatibility);
+        if (_motion != null) _motion.Actor.Ready = _slappyCompatibility.Ready;
+
+        if (_config != null && _motion != null && _behaviour != null && _animator != null && _brain != null)
+        {
+            var wasResting = _afk.Active;
+            _afk.Update(playerActive, FrameDelta, _config.AfkModeEnabled, _config.AfkTimeoutSeconds,
+                _motion, _behaviour, _brain, _animator);
+            _brain.SuppressGestureAndChatter = _afk.Active || _motion.Calling
+                || _config.BlockGesturesWhileMoving && _playerGait.RawSpeed > .25f;
+            if (_afk.Active && !wasResting) EnterAfk();
+            else if (!_afk.Active && wasResting)
+            {
+                _log.Information("[SmartNpc] 挂机结束。");
+                Diag?.Write(BuildDiagnostics("退出挂机模式"));
+            }
+            if (_afk.Active || _motion.Calling) mirrorJump = null;
         }
 
         // ── 决策 → 避障 → 执行 ──
@@ -2085,16 +1999,19 @@ public sealed unsafe class NpcController : IDisposable
              || (_condition?[ConditionFlag.ExecutingGatheringAction] ?? false)
              || (_condition?[ConditionFlag.Fishing] ?? false);
 
-            _behaviour.Update(playerDist, FrameDelta);
+            _behaviour.Update(playerDist, FrameDelta, _motion?.CurrentSpeed ?? 0, _playerGait.Velocity,
+                _motion is { CanRoam: true, Calling: false } && _animator is { Frozen: false });
 
             // 关键：目标点是**世界坐标**，而且"选点"与"走向点"分离 ——
             // 选完就认准那个坐标走到底，下一帧不会重置。
-            var goal = _behaviour.Goal(here, playerPos, playerRotation, playerDist);
+            var goal = _motion?.Calling == true ? new MoveGoal(here, Gait.站立, here.Y)
+                : _behaviour.Goal(here, playerPos, playerRotation, playerDist,
+                    _animator is { Frozen: false } ? _motion : null);
 
             // 玩家自己就在跑 → 她也跟着小跑。
             // 不这样写的话，只有"被拉开"才会跑：站着不动时你一开跑，
             // 她还是走路姿态 → 播 walk 动画，人在平移腿在小步迈，很假。
-            if (_playerSpeed >= Core.MotionTuning.RunGaitThreshold)
+            if (goal.Gait != Gait.站立 && _playerGait.IsRunning)
                 goal = goal with { Gait = Core.Gait.奔跑 };
 
             // 朝向：站着时看着玩家（观望状态额外加一个来回摆的偏角，
@@ -2111,7 +2028,7 @@ public sealed unsafe class NpcController : IDisposable
             // v0.16.2：头/眼超转幅、且随机选中了"转身追" → 让她把身体真的转过去。
             // AllowFullTurn 会解除 NpcMotion 的站定限幅，于是她是转过去的（带转身动作），
             // 而不是被硬掰成一个平移旋转。
-            var turnBody = _overflowMode == 2;
+            var turnBody = !_afk.Active && _overflowMode == 2;
 
             if (_motion is not null)
                 _motion.AllowFullTurn = turnBody;
@@ -2131,7 +2048,7 @@ public sealed unsafe class NpcController : IDisposable
                 // ⚠️ v0.17.1：动作与移动**互斥** ——
                 // 边做动作边移动 = 表情通路(AnimLock+BaseOverride)和走路动画互相抢 = 必然平移。
                 // 规则：做动作就不移动；一旦需要跟随（离你超过到位距离）就打断动作。
-                var actionBusy = _animator?.IsBusy ?? false;
+                var actionBusy = _motion.ActionBlocksMovement(_animator, mirrorJump);
 
                 // ⚠️⚠️ v0.17.4 铁律：动作播放期间**永远**不允许移动 —— 无条件。
                 // 用户原话："仍然不允许边走边做"。
@@ -2150,7 +2067,7 @@ public sealed unsafe class NpcController : IDisposable
                     // slide-trace 实锤：她站满 1.2 秒的代价是差距拉开到 6 米，
                     // 之后必然是一段 9 m/s 的滑行冲刺。她出现时玩家根本没在看
                     // "站姿"，看的是"赶紧跟上"——差距控制优先于站稳仪式感。
-                    if (playerDist > 2.5f || _playerRawSpeed > 0.8f)
+                    if (playerDist > 2.5f || _playerGait.RawSpeed > 0.8f)
                         _settleTimer = 0f;
                 }
 
@@ -2166,9 +2083,7 @@ public sealed unsafe class NpcController : IDisposable
                 // v0.18.69.21：挂机中冻结移动驱动 —— Enabled=false 仍是「跟随」态，
                 // 她与跟随点有半米内偏差时会走两步微调 → ApplyAuthority 移动接管
                 // 清掉坐姿循环基底 → "坐下去又站起来"。挂机 = 钉在原地，自愈兜底。
-                _motion.Paused = _afkActive
-                                 || settling || waitingAnim
-                                 || (_brain?.IsSpeaking ?? false) || actionBusy;
+                _motion.SetPause(settling, waitingAnim, _brain?.IsSpeaking == true, actionBusy, _afk.Active);
 
 
                 // ⚠️ 动作刚结束的那一帧：清掉时间轴记账。
@@ -2194,18 +2109,23 @@ public sealed unsafe class NpcController : IDisposable
                 //
 
                 // 警戒时步子放慢一点 —— 不是跑，是"贴过来但别冲过来"。
-                _motion.SpeedScale = _behaviour.Current == NpcBehavior.Behaviour.警戒 ? 0.85f : 1f;
+                var configuredSpeedScale = Math.Clamp(_config?.SpeedScale ?? 1f, 0.25f, 3f);
+                _motion.SpeedScale = _behaviour.Current == NpcBehavior.Behaviour.警戒
+                    ? configuredSpeedScale * 0.85f
+                    : configuredSpeedScale;
 
                 // ⚠️ v0.18.2：喂玩家位置 —— "卡住太久瞬移到你身边"的落点靠它。
                 _motion.PlayerPosition = playerPos;
                 _motion.PlayerRotation = player.Rotation;   // v0.18.4：出生点式落点的朝向基准
 
-                _motion.Update(_npc, goal, facing);
+                if (_animator is null || !_motion.Update(_npc, goal, facing, FrameDelta, _animator, _slappy, mirrorJump))
+                    return;
+                if (_motion.SecondaryReached) _behaviour.SettleSecondary(here);
+                if (_motion.ObstaclePending && _brain != null) _brain.SuppressGestureAndChatter = true;
+                _motion.ReportStall(_log, 0, territory, goal, FrameDelta);
+                if (_motion.JustReleased) _behaviour.Reset();
             }
         }
-
-        // 外观：推进"重建绘制对象"的分帧流程。
-        _appearance?.TickRebuild();
 
         // 她真的在动吗？动了就播对应姿态的动画，并把播放速度对上实际速度（否则是太空步）。
         // ⚠️ 第三个参数是姿态：走和跑必须切**不同的时间轴**，
@@ -2229,7 +2149,10 @@ public sealed unsafe class NpcController : IDisposable
 
         // 走路 / 奔跑 / 待机动画（跟随 / 移动的执行层算出来的姿态）。
         if (_motion is not null && _animator is not null)
+        {
             _animator.SetWalking(_motion.IsMoving, _motion.CurrentSpeed, _motion.CurrentGait);
+            _afk.ApplyPose(_animator, FrameDelta, _log, 0);
+        }
 
         //
         // ⚠️⚠️ v0.18.0 动画权威出口 —— 每帧无条件落地一次。
@@ -2248,7 +2171,9 @@ public sealed unsafe class NpcController : IDisposable
 
         // 头部 / 视线：站定时让她用头/眼睛看向你（而不是整个人拧过去）。
         // 走起来时收回来，免得边走边扭头。
-        ApplyHeadLook(playerDist, playerPos, player.EntityId);
+        // 外部接管时也不碰（别和对方的摆位 / 姿势抢头颈）。
+        if (_motion is null || !_motion.ExternallyMoved)
+            ApplyHeadLook(playerDist, playerPos, player.EntityId);
 
         // ── 逐帧诊断流水 ──
         // ⚠️ 默认**关闭**（v0.16.9：定位完成后按要求停用并删除了 turn-trace.txt）。
@@ -2289,14 +2214,15 @@ public sealed unsafe class NpcController : IDisposable
         //
         // 玩家停下后（rawSpeed 回落），小动作自然恢复。
         var blockWhileMoving = _config?.BlockGesturesWhileMoving ?? true;
-        var playerMoving = _playerRawSpeed > 0.25f;
+        var playerMoving = _playerGait.RawSpeed > 0.25f;
 
         var gestureGate = blockWhileMoving
             ? (_motion is { IsMoving: false } && !playerMoving)   // 站定 且 玩家没在走
             : !playerMoving;                                       // A 开：玩家走时永不插
 
         if (_behaviour is not null && _animator is not null
-            && gestureGate
+            && !_afk.Active && _motion?.Calling != true && gestureGate && _motion is not ({ IsJumping: true } or { ObstaclePending: true }) && (_config?.IdleActions ?? true)
+            && (_motion is null || !_motion.ExternallyMoved)   // v0.18.69.32：外部接管时别插小动作
             && !_animator.IsTurning   // ⚠️ 转身途中别插小动作：它走表情通路，会把转身动作冲掉
             && _behaviour.WantsIdleGesture(FrameDelta))
         {
@@ -2317,10 +2243,7 @@ public sealed unsafe class NpcController : IDisposable
         // ⚠️ 用 _wasTeleported 判"落后"：它在 NoticeTeleported 之后才被更新，
         // 这里读到的正是"这一帧刚发生了瞬移"，正是我们要的语义。
         // 放在最后，因为它依赖本帧算出的距离、行为状态与瞬移标记。
-        // ── v0.18.69.21 挂机模式：先推进检测（可能刚进入/退出），再用它做台词闸门 ──
-        TickAfkMode(playerPos, FrameDelta);
-
-        if (_brain is not null && _behaviour is not null && !_afkActive)
+        if (_brain is not null && _behaviour is not null && !_afk.Active)
         {
             // 她正在说话时保持当前情境不变，否则一句台词会被判成"情境变了"而打断。
             var lastScene = _brain.CurrentScene;
@@ -2342,7 +2265,7 @@ public sealed unsafe class NpcController : IDisposable
         // 放在情境反应之后：那边是"大情境"，这边是"具体事件"，
         // 两边共用 NpcBrain 的说话通道，谁先谁后只影响同一帧里谁抢到嘴。
         // ⚠️ 挂机模式下全部静默（v0.18.69.21）——她坐着休息，一句话都不说。
-        if (!_afkActive)
+        if (!_afk.Active)
         {
             UpdateEnvironmentLines();
             UpdateJobLines();
@@ -2369,7 +2292,6 @@ public sealed unsafe class NpcController : IDisposable
     private float _combatChatTimer;
     private float _lastHpPercent = 1f;
     private bool  _hasHp;
-    private bool  _wasTargeted;
     private float _gazeHold;
     private float _closeHold;
 
@@ -2387,7 +2309,6 @@ public sealed unsafe class NpcController : IDisposable
         _combatChatTimer  = 0f;
         _hasHp            = false;
         _lastHpPercent    = 1f;
-        _wasTargeted      = false;
         _gazeHold        = 0f;
         _closeHold        = 0f;
 
@@ -2503,7 +2424,6 @@ public sealed unsafe class NpcController : IDisposable
 
     private ushort _lastPlayerEmoteId;
     private float  _emoteProbeTimer;
-    private float  _emoteReactCooldown;
 
     /// <summary>玩家上一次对她做的动作（诊断显示用）。</summary>
     public string LastPlayerEmote { get; private set; } = string.Empty;
@@ -2519,7 +2439,6 @@ public sealed unsafe class NpcController : IDisposable
         if (_brain is null)
             return;
 
-        _emoteReactCooldown -= FrameDelta;
         _emoteProbeTimer    -= FrameDelta;
 
         if (_emoteProbeTimer > 0f)
@@ -2561,9 +2480,6 @@ public sealed unsafe class NpcController : IDisposable
         if (!IsPlayerTargetingHer())
             return;
 
-        if (_emoteReactCooldown > 0f)
-            return;
-
         var name = NpcAnimator.EmoteNames.TryGetValue(emoteId, out var n) ? n : string.Empty;
 
         // v0.18.69.11：忽略名单（/pose「改变姿势」等）—— 不是对她做的互动，
@@ -2578,13 +2494,10 @@ public sealed unsafe class NpcController : IDisposable
         var pool = Core.NpcEmoteReactions.Lines(_brain.CurrentPersona, kind)
                 ?? Core.NpcEmoteReactions.Lines(_brain.CurrentPersona, NpcLines.React.通用);
 
-        if (pool is null)
+        if (!_brain.OnEmote(name, pool))
             return;
 
-        _emoteReactCooldown = 3f;      // 防连击：连做两个动作不会连说两句
-        LastPlayerEmote     = name.Length > 0 ? name : "#" + emoteId;
-
-        _brain.OnEmote(name, pool);
+        LastPlayerEmote = name.Length > 0 ? name : "#" + emoteId;
 
         // v0.18.62：回应走**语义映射表**（用户否决"一律镜像"）—— 每个动作都要有
         // "合适"的回应：军礼回军礼、跳舞回拍手、亲昵回害羞、攻击回害怕、声援回加油……
@@ -2854,10 +2767,7 @@ public sealed unsafe class NpcController : IDisposable
                     && tm.Target is { } t
                     && t.Address == _npc.Address;
 
-        if (targeted && !_wasTargeted && (_config?.TouchLines ?? true))
-            _brain.OnTouch(Core.NpcLines.Touch.被选中, 15f);
-
-        _wasTargeted = targeted;
+        _brain.UpdateSelection(targeted, _config?.TouchLines ?? true);
 
         // ── 玩家在看她 / 贴得很近 ──────────────────────────────
         //
@@ -2865,7 +2775,7 @@ public sealed unsafe class NpcController : IDisposable
         // 她平时跟在身后，所以你要真的回头看她，才会触发——这正是我们要的语义。
         var toNpcYaw = MathF.Atan2(here.X - playerPos.X, here.Z - playerPos.Z);
         var facing   = MathF.Abs(NormalizeAngle(toNpcYaw - playerRotation)) < 0.6f;   // ±35°
-        var still    = _playerRawSpeed < 0.25f;
+        var still    = _playerGait.RawSpeed < 0.25f;
         var inRange  = playerDist is > 0.6f and < 8f;
 
         if (facing && still && inRange)
@@ -3036,6 +2946,14 @@ public sealed unsafe class NpcController : IDisposable
 
         var character = (Character*)_npc.Address;
         var go        = (GameObject*)_npc.Address;
+
+        if (_motion?.Actor is { Selected: true } actor)
+        {
+            if (!actor.Ready) return;
+            if (actor.LookAtPlayer && playerEntityId != 0) SetHeadTarget(character, playerEntityId);
+            else ClearHeadTarget(character);
+            return;
+        }
 
         // ── v0.18.31「始终不注视玩家」：最高优先级，直接完全关闭注视 ──
         if (_config?.NeverGazeAtPlayer ?? false)
@@ -3230,6 +3148,7 @@ public sealed unsafe class NpcController : IDisposable
         if (_framework is not null)
             _framework.Update -= OnFrameworkUpdate;
 
+        _slappy?.Withdraw();
         // v0.18.69.22：副 NPC 全部送走。
         SubNpcs?.Dispose();
         SubNpcs = null;
@@ -3243,7 +3162,6 @@ public sealed unsafe class NpcController : IDisposable
             NpcFactory.Despawn(handle);
         }
 
-        NpcGround.Reset();
         _npc = null;
     }
 }

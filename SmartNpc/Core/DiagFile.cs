@@ -69,6 +69,23 @@ public sealed class DiagFile
         }
     }
 
+    // 主副槽共享最近记录。沿用停步日志每槽 5 秒的限频，不在正常跟随时写盘。
+    private static readonly Queue<string> Stalls = new();
+
+    internal static void RecordStall(string message)
+    {
+        try
+        {
+            if (Stalls.Count >= 24) Stalls.Dequeue();
+            Stalls.Enqueue($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} v{Plugin.DisplayVersion} {message}");
+            File.WriteAllLines(Path.Combine(LoadProbe.LogDirectory, "last-stall.txt"), Stalls);
+        }
+        catch
+        {
+            // 诊断文件不可写时仍保留 Dalamud 日志。
+        }
+    }
+
     public override string ToString() => FilePath;
 }
 
@@ -83,14 +100,16 @@ internal static class LoadProbe
 {
     internal const string MarkerName = "module-loaded.txt";
 
+    internal static string LogDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "XIVLauncherCN", "pluginConfigs", "SmartNpc");
+
     [System.Runtime.CompilerServices.ModuleInitializer]
     internal static void Init()
     {
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "XIVLauncherCN", "pluginConfigs", "SmartNpc");
+            var dir = LogDirectory;
 
             Directory.CreateDirectory(dir);
             File.WriteAllText(Path.Combine(dir, MarkerName),

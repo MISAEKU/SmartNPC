@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using Dalamud.Game.Command;
+using Dalamud.Game.Gui.ContextMenu;
 using Dalamud.IoC;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
@@ -26,7 +27,6 @@ public sealed class Plugin : IDalamudPlugin
     private Configuration? _config;
     private ConfigWindow? _configWindow;
     private readonly WindowSystem _windows = new("SmartNpcWindows");
-    private Dalamud.Game.Gui.ContextMenu.MenuItem[]? _contextItems;
 
     /// <summary>
     /// 自建诊断文件（不依赖 Dalamud 日志 —— 那个日志到 100MB 就停写了）。
@@ -150,27 +150,11 @@ public sealed class Plugin : IDalamudPlugin
         // v0.18.69.23 二轮（用户裁定）：副 NPC 的设置不再是独立浮动窗口 ——
         // 全部收进主设置窗口顶部的横栏子页（主 NPC + 副 1/2/3 四个 Tab），见 SubNpcPanel。
 
-        Try("注册右键菜单", () =>
-        {
-            // v0.18.51：不再往根菜单里塞两行 —— 合成**一个父级「智能 NPC」**，
-            // 点开再选。Dalamud 的做法是 IsSubmenu=true + 点击时 args.OpenSubmenu(子项)。
-            _contextItems =
-            [
-                new Dalamud.Game.Gui.ContextMenu.MenuItem
-                {
-                    Name      = "智能 NPC",
-                    IsSubmenu = true,
-                    OnClicked = args => args.OpenSubmenu(BuildNpcSubmenu(ctl)),
-                },
-            ];
-
-            foreach (var item in _contextItems)
-                ContextMenu.AddMenuItem(Dalamud.Game.Gui.ContextMenu.ContextMenuType.Default, item);
-        });
+        Try("注册右键菜单", () => ContextMenu.OnMenuOpened += OnMenuOpened);
 
         Try("注册指令", () => Commands.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "智能 NPC。参数：probe / config / summon / dismiss / look / naked / say <内容> / emote <动作> / persona <人格> / status；不带参数则打开面板。",
+            HelpMessage = "智能 NPC。参数：config / summon / dismiss / look / naked / say <内容> / emote <动作> / persona <人格> / status / probe；不带参数打开面板。",
             ShowInHelp  = true,
         }));
 
@@ -185,37 +169,66 @@ public sealed class Plugin : IDalamudPlugin
         SafeWrite("加载完成｜版本=" + DisplayVersion + Environment.NewLine + _initTrace);
 
         // 加载问候走日志。聊天栏只在它可用时才打印——构造早期它可能还不可用。
-        try { Chat.Print($"[SmartNpc] v{DisplayVersion} 已加载。输入 /smartnpc 打开面板。"); }
-        catch { /* 聊天服务还不可用就算了 */ }
+        // 加载时不再往聊天栏发送常驻问候，避免每次重载都刷出无操作价值的提示。
 
         // ⚠️ 最后一道保险：就算上面有什么漏网的，**也绝不让异常逃出构造函数**。
         // 走到这里插件已经基本可用了，让它因为一句日志加载失败是最蠢的失败方式。
         // 注意 catch 之后不能再有会抛异常的代码。
     }
 
-    /// <summary>
-    /// 右键父菜单「智能 NPC」展开后的子项（v0.18.51）。
-    ///
-    /// <para>用户要求：原来只有「打个招呼」「打开面板」两项，太少 ——
-    /// 现在把主动互动都放进来（问天气 / 问时间 / 问心情 / 夸她 / 谢她 / 摸头 / 让她歇会儿），
-    /// 并全部收进一个父级里，免得根菜单被我们占满。</para>
-    ///
-    /// <para>⚠️ 每次展开都<b>新建</b>一份：这些 MenuItem 是 record，
-    /// 复用的话 Dalamud 那边的引用计数 / 相等比较会出问题（它按值相等来去重）。</para>
-    /// </summary>
-    private static Dalamud.Game.Gui.ContextMenu.MenuItem[] BuildNpcSubmenu(NpcController ctl) =>
-    [
-        new() { Name = "打个招呼",   OnClicked = _ => ctl.Greet() },
-        new() { Name = "询问天气",   OnClicked = _ => ctl.AskWeather() },
-        new() { Name = "询问时间",   OnClicked = _ => ctl.AskTime() },
-        new() { Name = "询问心情",   OnClicked = _ => ctl.AskMood() },
-        new() { Name = "夸夸她",     OnClicked = _ => ctl.Praise() },
-        new() { Name = "谢谢她",     OnClicked = _ => ctl.Thank() },
-        new() { Name = "摸摸头",     OnClicked = _ => ctl.PatHead() },
-        new() { Name = "让她歇一会儿", OnClicked = _ => ctl.Rest() },
-        new() { Name = "道别",       OnClicked = _ => ctl.Farewell() },
-        new() { Name = "打开面板",   OnClicked = _ => ctl.OpenPanel() },
-    ];
+    private void OnMenuOpened(IMenuOpenedArgs args)
+    {
+        if (_controller is not { } ctl || args.MenuType != ContextMenuType.Default
+            || args.Target is not MenuTargetDefault target) return;
+
+        // 自建对象有时不在 Dalamud 对象表。仅在菜单没有相冲突的身份时尝试硬目标。
+        var address = target.TargetObject?.Address ?? 0;
+        if (address == 0 && target.TargetContentId == 0 && TargetManager?.Target is { } selected
+            && (target.TargetObjectId is 0 or 0xE0000000 || target.TargetObjectId == selected.GameObjectId))
+            address = selected.Address;
+
+        var items = BuildNpcSubmenu(ctl, address);
+        args.AddMenuItem(new MenuItem
+        {
+            Name = "智能 NPC",
+            IsSubmenu = true,
+            OnClicked = click => click.OpenSubmenu(items),
+        });
+    }
+
+    // 开菜单时固定目标。点击时重新验证，防止换区、送走重召或地址复用后回应串人。
+    private static MenuItem[] BuildNpcSubmenu(NpcController ctl, nint address)
+    {
+        MenuItem panel = new() { Name = "打开面板", OnClicked = _ => ctl.OpenPanel() };
+        if (ctl.InteractionAt(address).Brain is not { } brain) return [panel];
+        MenuItem Item(string name, NpcLines.Ask? topic = null) => new()
+        {
+            Name = name,
+            OnClicked = _ =>
+            {
+                if (ctl.InteractionAt(address).Brain != brain) return;
+                if (topic.HasValue) brain.OnAsk(topic.Value);
+                else brain.Greet();
+            },
+        };
+        return
+        [
+            Item("打个招呼"), Item("询问天气", NpcLines.Ask.问天气), Item("询问时间", NpcLines.Ask.问时间),
+            Item("询问心情", NpcLines.Ask.问心情), Item("夸夸她", NpcLines.Ask.被夸奖),
+            Item("谢谢她", NpcLines.Ask.被道谢), Item("摸摸头", NpcLines.Ask.被摸头),
+            Item("让她歇一会儿", NpcLines.Ask.歇息), Item("道别", NpcLines.Ask.告别),
+            new MenuItem
+            {
+                Name = "呼唤",
+                OnClicked = _ =>
+                {
+                    var current = ctl.InteractionAt(address);
+                    if (current.Brain == brain) current.Motion?.RequestCall();
+                },
+            },
+            panel,
+        ];
+    }
 
     /// <summary>
     /// 尽早建好诊断文件，而且**刻意不依赖任何 [PluginService]**。
@@ -285,7 +298,6 @@ public sealed class Plugin : IDalamudPlugin
 
             var config = pi.GetPluginConfig() as Configuration ?? new Configuration();
             config.Sanitize();
-            pi.SavePluginConfig(config);
             return config;
         }
         catch (Exception ex)
@@ -298,7 +310,9 @@ public sealed class Plugin : IDalamudPlugin
             try { Log?.Error(ex, "[SmartNpc] 读取配置失败，改用默认值。"); }
             catch { /* 日志服务不可用就算了，diag 里已经记全了 */ }
 
-            return new Configuration();
+            var fallback = new Configuration();
+            fallback.Sanitize();
+            return fallback;
         }
     }
 
@@ -399,13 +413,14 @@ public sealed class Plugin : IDalamudPlugin
                 break;
             case "stop":     _controller.StopAction(); break;
             case "diag":     _controller.LogDiagnostics(); break;
+            case "probe":    _controller.LogDiagnostics(); break;
 
             case "config":
                 TogglePanel();
                 break;
 
             default:
-                Chat.Print($"[SmartNpc] 未知子命令「{verb[0]}」。可用：probe / config / summon / dismiss / look / naked / say / emote / persona / status");
+                Chat.Print($"[SmartNpc] 未知子命令「{verb[0]}」。可用：config / summon / dismiss / look / naked / say / emote / persona / status / probe");
                 break;
         }
     }
@@ -425,7 +440,9 @@ public sealed class Plugin : IDalamudPlugin
     /// <summary>版本号（界面与指令里显示用），与 csproj 的 &lt;Version&gt; 同源。</summary>
     public static string DisplayVersion
         => typeof(Plugin).Assembly.GetName().Version is { } v
-            ? $"{v.Major}.{v.Minor}.{v.Build}"
+            ? v.Revision > 0
+                ? $"{v.Major}.{v.Minor}.{v.Build}.{v.Revision}"
+                : $"{v.Major}.{v.Minor}.{v.Build}"
             : "unknown";
 
     public void Dispose()
@@ -449,14 +466,7 @@ public sealed class Plugin : IDalamudPlugin
 
         try { if (_config is not null) PluginInterface?.SavePluginConfig(_config); } catch { }
 
-        if (_contextItems is not null)
-        {
-            foreach (var item in _contextItems)
-            {
-                try { ContextMenu?.RemoveMenuItem(Dalamud.Game.Gui.ContextMenu.ContextMenuType.Default, item); }
-                catch { }
-            }
-        }
+        try { ContextMenu.OnMenuOpened -= OnMenuOpened; } catch { }
 
         // ⚠️ 必须同步收尾：IFramework 是插件作用域的，
         // 卸载时挂在它上面的 RunOnTick 回调会被 Dalamud 处置掉，再也不会执行。

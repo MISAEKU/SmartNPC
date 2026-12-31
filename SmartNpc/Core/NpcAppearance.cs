@@ -35,15 +35,12 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
     private const int UpdateCustomizeSize = 32;
 
     private NpcHandle? _npc;
-    private byte[]?    _pendingCustomize;
-    private byte[]?    _pendingEquipment;
+    internal bool Rebuilding => _rebuildPhase >= 0;
 
     public void Bind(NpcHandle handle)
     {
-        _npc              = handle;
-        _pendingCustomize = null;
-        _pendingEquipment = null;
-        _rebuildPhase     = -1;
+        _npc = handle;
+        _rebuildPhase = -1;
     }
 
     /// <summary>
@@ -81,6 +78,25 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
         {
             character->CharacterSetup.CopyFromCharacter(player, CharacterSetupContainer.CopyFlags.WeaponHiding);
             character->CharacterSetup.CopyFromCharacter(character, default);
+        }
+
+        // ── 1.5) 类型归一化（v0.18.69.32）──
+        //
+        // ⚠️ CopyFromCharacter 会把 GameObject.ObjectKind / SubKind 一并抄成玩家的
+        //    Pc(1) / Player(4)。对外看她就成了"另一个玩家"——但她是凭空造出来的，
+        //    既没有同步码也不是真玩家。Slappy & Grabby 之类的插件按 ObjectKind 判断
+        //    "其他玩家 vs NPC"：Pc 会走进"其他玩家只认同步配对"的关卡（牵手 / 牵绳 /
+        //    抱起 / 抓握 / DPS 全被拒，且因为 ObjectIndex 对不上连配对哈希都算不出来）。
+        //
+        //    所以把她标成 BattleNpc(2) + 子类型 Pet(2)：这套组合正是 Slappy & Grabby
+        //    的 Humanized 通道（"画成人的宠物"）认的形态——抓握 / 拍打 / 亲吻 / 牵手 /
+        //    牵绳 / 抱起 / DPS 全部按"本地角色"放行（不问人、只在本地屏幕生效）。
+        //    EventNpc(3) 只能走普通 NPC 通道，DPS 仍会被拒，故不用。
+        //    （只能套完外观之后再写：CopyFromCharacter 会把类型盖回 Pc。）
+        {
+            var go = (GameObject*)character;
+            go->ObjectKind         = ObjectKind.BattleNpc;
+            go->BattleNpcSubKind   = BattleNpcSubKind.Pet;
         }
 
         // ── 2) 模型来源归一化 ──
@@ -159,14 +175,13 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
 
         _npc.StructureKey = StructureKey(design.Customize);
 
-        if (!skeletonChanged && TryUpdateDrawData(character, design.Customize, design.Equipment))
+        if (!Rebuilding && !skeletonChanged && TryUpdateDrawData(character, design.Customize, design.Equipment))
         {
             log.Debug("[SmartNpc] 已就地套用 Glamourer 设计。");
             return true;
         }
 
-        Rebuild();
-        return true;
+        return Rebuild();
     }
 
     private static void WriteWeapon(Character* character, DrawDataContainer.WeaponSlot slot, ulong weaponData)
@@ -215,9 +230,6 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
         if (customize.Length < CustomizeLength || equipment.Length < EquipmentLength)
             return false;
 
-        _pendingCustomize = customize;
-        _pendingEquipment = equipment;
-
         var character = (Character*)_npc.Address;
 
         var skeletonChanged =
@@ -241,7 +253,7 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
         character->DrawData.VieraEarsHidden = false;
 
         // ── 2) 已是人形且骨架没变 → 就地刷新，不碰绘制对象生命周期 ──
-        if (!skeletonChanged)
+        if (!Rebuilding && !skeletonChanged)
         {
             if (TryUpdateDrawData(character, customize, equipment))
             {
@@ -253,8 +265,8 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
         }
 
         // ── 3) 需要重建 ──
-        Rebuild();
-        return true;
+        _npc.StructureKey = StructureKey(customize);
+        return Rebuild();
     }
 
     /// <summary>
@@ -288,20 +300,19 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
     /// <summary>
     /// 重建绘制对象。分帧进行：撤下 → 等就绪 → 开启 → 等出现且确实是人类模型。
     /// </summary>
-    private void Rebuild()
+    private bool Rebuild()
     {
         if (_npc is not { IsAlive: true })
-            return;
+            return false;
 
         var gameObject = (GameObject*)_npc.Address;
         gameObject->DisableDraw();
-
-        _npc.StructureKey = _pendingCustomize is null ? 0 : StructureKey(_pendingCustomize);
 
         // 这里不自己驱动重建 —— 交给 NpcController 每帧推进阶段，
         // 这样"等就绪"不会阻塞，也不依赖某个一次性回调。
         _rebuildPhase = 0;
         _rebuildTicks = 0;
+        return true;
     }
 
     // ⚠️ 初值必须是 -1（"没有待重建的事"）。默认的 0 会被 TickRebuild 当成
@@ -309,53 +320,44 @@ public sealed unsafe class NpcAppearance(IPluginLog log)
     private int  _rebuildPhase = -1;
     private int  _rebuildTicks;
 
-    /// <summary>由 NpcController 每帧调用，推进重建流程。</summary>
-    public void TickRebuild()
+    /// <summary>仅在重建结束的那一帧返回结果。等待中或本帧没有重建时返回 null。</summary>
+    public bool? TickRebuild()
     {
-        if (_npc is not { IsAlive: true } || _rebuildPhase < 0)
-            return;
+        if (_npc is not { IsAlive: true } || !Rebuilding)
+            return null;
 
         var gameObject = (GameObject*)_npc.Address;
-
-        switch (_rebuildPhase)
+        if (_rebuildPhase == 0)
         {
-            case 0:
-                // 撤下之后先给游戏两帧清空旧对象，否则会读到"还没清空"的旧指针 → 假成功。
-                if (++_rebuildTicks < 2)
-                    return;
+            // 撤下后给游戏两帧清空旧对象。DisableDraw 后必须先请求绘制，不能先等就绪。
+            if (++_rebuildTicks < 2)
+                return null;
 
-                // ⚠️ 这里**同样不能先等 IsReadyToDraw**：DisableDraw 之后绘制对象已经被销毁，
-                // IsReadyToDraw() 必然为 false，先等它就是死锁（和造人时踩的是同一个坑）。
-                // 正确顺序：先请求绘制，再等绘制对象出现。
-                gameObject->EnableDraw();
-                _rebuildPhase = 1;
-                _rebuildTicks = 0;
-                return;
-
-            case 1:
-                var draw = gameObject->DrawObject;
-                if (draw is null || !draw->IsVisible)
-                {
-                    // 每隔约半秒重申一次"请绘制"，防止标志被游戏翻回去。
-                    if (_rebuildTicks % 30 == 0)
-                        gameObject->EnableDraw();
-
-                    if (++_rebuildTicks > 240) _rebuildPhase = -1;
-                    return;
-                }
-
-                // 必须是人类模型，否则说明游戏没换掉绘制对象 —— 不能算成功。
-                if (draw->Object.GetObjectType() != SceneObjectType.CharacterBase ||
-                    ((CharacterBase*)draw)->GetModelType() != CharacterBase.ModelType.Human)
-                {
-                    if (++_rebuildTicks > 240) _rebuildPhase = -1;
-                    return;
-                }
-
-                log.Debug("[SmartNpc] 绘制对象重建完成。");
-                _rebuildPhase = -1;
-                return;
+            gameObject->EnableDraw();
+            _rebuildPhase = 1;
+            _rebuildTicks = 0;
+            return null;
         }
+
+        var draw = gameObject->DrawObject;
+        var visible = draw is not null && draw->IsVisible;
+        var human = visible && draw->Object.GetObjectType() == SceneObjectType.CharacterBase
+                            && ((CharacterBase*)draw)->GetModelType() == CharacterBase.ModelType.Human;
+        if (!visible && _rebuildTicks % 30 == 0)
+            gameObject->EnableDraw();
+
+        return CheckRebuild(human);
+    }
+
+    private bool? CheckRebuild(bool visibleHuman)
+    {
+        if (_rebuildPhase != 1 || (!visibleHuman && ++_rebuildTicks <= 240))
+            return null;
+
+        _rebuildPhase = -1;
+        if (visibleHuman) log.Debug("[SmartNpc] 绘制对象重建完成。");
+        else log.Warning("[SmartNpc] 外观重建超时，未确认可见的人形模型。");
+        return visibleHuman;
     }
 
     /// <summary>骨架指纹：种族/性别/体型/部族。这几个变了才需要换骨架资源。</summary>

@@ -216,8 +216,9 @@ public sealed unsafe class NpcAnimator
         _cfgIdleRow      = emoteRowId;
         _cfgPlayEmoteRow = playEmoteRow;
         _cfgIdleLoop     = loopTimeline;
+        if (AfkSitActive) return true; // 只保存新选择，醒来后再切换姿势。
 
-        if (_npc is { IsAlive: true } && !Frozen && !IsWalking && _remaining <= 0f)
+        if (_npc is { IsAlive: true } && !Frozen && !ObstaclePending && _jumpPhase == 0 && !IsWalking && _remaining <= 0f)
         {
             // 站着且没在做小动作时改选/召唤推送 = 立即进入（这轮算已放松，不再重复进）。
             _relaxed = true;
@@ -251,6 +252,8 @@ public sealed unsafe class NpcAnimator
     /// </summary>
     private void EnterPoseEmote(ushort playEmoteRow, ushort loopTimeline, ushort row)
     {
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
         // ⚠️ v0.18.66：重入闸 —— 同一行 2 秒内重复进 = 起手动画连播（用户实测
         // "进入动画重复两三次才进待机"）。合法的连续换姿势由切换间隔（≥5s）保证，
         // 2 秒内的同行重入只可能是计时/推送的毛刺，直接忽略。
@@ -271,7 +274,7 @@ public sealed unsafe class NpcAnimator
         var startDur = PoseStartDurationFor(playEmoteRow);   // ⚠️ 用隐藏行号判（v0.18.69.6 修正）
         TracePose($"姿势进入：行{playEmoteRow} 起手#{startTl}({startDur:F1}s) → ④循环{loopTimeline}");
         if (startTl != 0)
-            PlayByTimeline(startTl, "姿势起手", startDur);
+            PlayByTimeline(startTl, "姿势起手", startDur, idle: true);
 
         SchedulePoseCycle();
     }
@@ -284,8 +287,10 @@ public sealed unsafe class NpcAnimator
     /// </summary>
     public bool EnterAfkSit(ushort playEmoteRow, ushort loopTimeline)
     {
-        if (playEmoteRow == 0 || loopTimeline == 0)
+        if (JumpActive || playEmoteRow == 0 || loopTimeline == 0)
             return false;
+
+        if (ExternalTakeover) return false;   // 外部接管中（v0.18.69.32）：不碰动画字段
 
         if (_npc is not { IsAlive: true } || Frozen)
             return false;
@@ -304,6 +309,10 @@ public sealed unsafe class NpcAnimator
         if (!AfkSitActive)
             return;                          // 没进过挂机坐姿，别误伤普通姿势状态
 
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
+        // 刚开始坐下就醒来时，只中止坐下的起手，保留玩家手动点播的其他动作。
+        if (_idleAction && IsBusy && CurrentAction == "姿势起手") Stop();
         SuppressPoseAutoSwitch = false;
         AfkSitActive           = false;
         ExitPoseEmote("挂机结束");
@@ -322,6 +331,8 @@ public sealed unsafe class NpcAnimator
     {
         if (playEmoteRow == 0)
             return false;
+
+        if (ExternalTakeover) return false;   // 外部接管中（v0.18.69.32）：不碰动画字段
 
         // ⚠️ v0.18.66：不再预置 _idleAutoTimer —— 旧版把计时预置到"还差 2.5 秒"，
         // 回应播完 2.5 秒就强制换姿势（起手重播，用户实测"进入动画重复两三次"的帮凶）。
@@ -420,7 +431,7 @@ public sealed unsafe class NpcAnimator
                              playEmoteRow, startTl, loopTimeline);
                 Diag?.Append($"[SmartNpc] PlayEmote 行={playEmoteRow} 被拒 → 兜底 起手#{startTl}({PoseStartSeconds:F1}s)→④循环{loopTimeline}");
                 if (startTl != 0)
-                    PlayByTimeline(startTl, "姿势起手（兜底）", PoseStartSeconds);
+                    PlayByTimeline(startTl, "姿势起手（兜底）", PoseStartSeconds, idle: true);
             }
         }
         else
@@ -440,6 +451,8 @@ public sealed unsafe class NpcAnimator
     /// 否则"选回默认待机"根本清不掉姿势基底（v0.18.65 起的潜伏 bug）。</summary>
     private void ExitPoseEmote(string reason)
     {
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
         if (!_poseEmoteActive && _poseFallbackBase == 0 && _lastPoseRow == 0)
             return;
 
@@ -573,6 +586,11 @@ public sealed unsafe class NpcAnimator
     public string? CurrentAction { get; private set; }
 
     public bool IsBusy => _remaining > 0f;
+    private bool _idleAction;
+    internal bool CanYieldToJump => _idleAction && !AfkSitActive && !Frozen && !ExternalTakeover;
+    // 寻路等待和两跳之间也要挡住自动姿势、小动作，不能把停步误认成待机。
+    internal bool ObstaclePending { get; set; }
+    private bool JumpActive => _jumpPhase == 1 || _jumpHold > 0f;
 
     /// <summary>行走动画的时间轴行号；0 = 没找到（走路时就没有动画）。</summary>
     public ushort WalkTimeline { get; private set; }
@@ -594,7 +612,6 @@ public sealed unsafe class NpcAnimator
     {
         var wanted = rowId > 0 && rowId <= ushort.MaxValue ? (ushort)rowId : (ushort)0;
         WalkTimeline = wanted == 0 ? _autoWalkTimeline : wanted;
-        IsWalking    = false;
     }
 
     /// <summary>行走时间轴是怎么来的（写进日志，便于人工纠正）。</summary>
@@ -627,7 +644,80 @@ public sealed unsafe class NpcAnimator
     public void Bind(NpcHandle handle)
     {
         _npc = handle;
+        ExternalTakeover = ExternalMotion = false;
+        _lastWrittenBase = _locoAnnounced = 0;
+        _lastWriteStuck = false;
         Stop();
+    }
+
+    // 接管时禁止所有自主动作。只有纯位移接管仍允许 ApplyAuthority 维护步态。
+    public bool ExternalTakeover { get; private set; }
+    public bool ExternalMotion { get; private set; }
+    private int _walkStarts, _runStarts, _baseRepairs;
+    private bool _resetSpeed;
+    internal string ControlSummary =>
+        $"{(ExternalMotion ? "位移跟播" : ExternalTakeover ? "让位" : "自主")} 基底#{WrittenBase} Walk起播={_walkStarts} Run起播={_runStarts} 补槽={_baseRepairs}";
+
+    internal bool SelectActorAction(NpcActorControl actor, string name)
+    {
+        if (!TryResolve(name, out var timeline)) return false;
+        actor.ActionName = name;
+        actor.Timeline = timeline;
+        return true;
+    }
+
+    // 与普通动作共用唯一的基底写入者。选择变化才起播，同一动画缺槽时只补槽。
+    internal void HoldActorTimeline(ushort timeline)
+    {
+        if (!ExternalTakeover || ExternalMotion || Frozen || _npc is not { IsAlive: true }) return;
+        var character = (Character*)_npc.Address;
+        var desired = timeline != 0 ? timeline : IdleTimeline;
+        if (character->Timeline.OverallSpeed != 1f) character->Timeline.OverallSpeed = 1f;
+        EnterLocomotionMode(character, desired);
+        _lastWrittenBase = desired;
+        if (desired != 0 && _announcedTimeline != desired)
+            character->Timeline.TimelineSequencer.PlayTimeline(desired);
+        _announcedTimeline = desired;
+    }
+
+    // Slappy 在动作变化时给拟人宠物写 BaseOverride，引擎自行切换循环。
+    // 仅替换与玩家完全相同的战斗移动基底，保留对方的锁、方向、速度和播放进度。
+    internal void NormalizeLedMovement(ushort mirrored)
+    {
+        if (!ExternalTakeover || ExternalMotion || Frozen || _npc is not { IsAlive: true }) return;
+        var character = (Character*)_npc.Address;
+        if (character->Mode != CharacterModes.AnimLock || character->Timeline.BaseOverride != mirrored) return;
+
+        // ActionTimeline 的 battle/ 和 battle/style1/ 对应 normal/，不含跳跃和表情。
+        ushort normal = mirrored switch
+        {
+            41 or 12002 => KnownWalkTimeline,
+            42 or 12003 => 14, 43 or 12004 => 15, 44 or 12005 => 16,
+            50 or 12008 => KnownRunTimeline,
+            51 or 12009 => 23, 52 or 12010 => 24,
+            35 or 12006 => KnownTurnLeftTimeline, 36 or 12007 => KnownTurnRightTimeline,
+            58 => 30,
+            _ => 0
+        };
+        if (normal == 0) return;
+        character->Timeline.BaseOverride = normal;
+        // 松手后若对方只解锁而未清槽，不能把本次修正误判为持续的外部动画。
+        _lastWrittenBase = normal;
+    }
+
+    internal void SetControl(bool external, bool ownsAnimation, bool recovering)
+    {
+        var followMotion = external && !ownsAnimation && !recovering;
+        if (external == ExternalTakeover && followMotion == ExternalMotion) return;
+
+        // 只撤销托管记账。外部动画和释放帧绝不能写 Mode、速度或任何时间轴。
+        // 自主行走直接转纯牵手时，保留同一条已起播的循环。
+        var continuing = !ExternalTakeover && followMotion ? _locoAnnounced : (ushort)0;
+        ClearPlayback();
+        _locoAnnounced = continuing;
+        ExternalTakeover = external;
+        ExternalMotion = followMotion;
+        _resetSpeed = true;
     }
 
     /// <summary>从 Emote 表建立"名字 → ActionTimeline 行号"的索引。</summary>
@@ -817,6 +907,8 @@ public sealed unsafe class NpcAnimator
         if (!LipSyncEnabled)
             return;
 
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
         if (_npc is not { IsAlive: true } || Frozen || _lipsTalk.Count == 0)
         {
             // 没有口型数据 / 她不在场 / 换区冻结期 —— 无条件出路：还原成默认（闭嘴）一次。
@@ -931,6 +1023,8 @@ public sealed unsafe class NpcAnimator
         if (_npc is not { IsAlive: true })
             return false;
 
+        if (ExternalTakeover) return false;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
         if (!TryResolve(nameOrAlias, out var timelineId))
         {
             _log.Warning("[SmartNpc] 不认识的动作「{0}」。面板里列的就是能播的；也可以直接给时间轴行号。可用举例：{1}",
@@ -941,8 +1035,9 @@ public sealed unsafe class NpcAnimator
         return PlayByTimeline(timelineId, nameOrAlias, duration);
     }
 
-    private bool PlayByTimeline(ushort timelineId, string label, float duration)
+    private bool PlayByTimeline(ushort timelineId, string label, float duration, bool idle = false)
     {
+        if (JumpActive || (idle && (_jumpPhase == 3 || ObstaclePending))) return false;
         if (_npc is not { IsAlive: true } || Frozen)   // 换区冻结期不许播
         {
             TraceAction($"PLAY-SKIP「{label}」tl={timelineId} alive={_npc?.IsAlive} frozen={Frozen} dur={duration:F1}");
@@ -996,6 +1091,7 @@ public sealed unsafe class NpcAnimator
         // 真正写原生字段统一交给本帧末尾的 ApplyAuthority（每帧无条件补写）。
         //
         _currentTimeline = timelineId;
+        _idleAction = idle;
 
         IsWalking = false;
         IsRunning = false;
@@ -1042,25 +1138,14 @@ public sealed unsafe class NpcAnimator
     /// <param name="gait">当前姿态。</param>
     public void ApplyAuthority(bool moving, float speed, Gait gait)
     {
-        if (_npc is not { IsAlive: true } || Frozen)
+        if (_npc is not { IsAlive: true } || Frozen || (ExternalTakeover && !ExternalMotion))
             return;
 
-        // ⚠️ v0.18.8：跳跃动画窗口内不接管 —— 走路/待机/表情都会把刚写进去的
-        // 跳跃时间轴覆盖掉（"跳一下没有动画"的最后一个成因）。
-        if (_jumpHold > 0f)
-            return;
-
-        // v0.18.14：31（起跳）按**原生速度**播放。
-        // 正常播放速度由移动状态决定（0.60~2.2），而 31 只在起跳瞬间出现——
-        // 慢速态会把这一瞬拉长（trace 实测站立 0.16s ↔ 跑动 0.05s，差 3 倍，
-        // 正好等于两个场景的速度倍率差，原生长度 ≈0.1s）。
-        // 空中（phase 2）走 _jumpHold 早退、不碰速度 → 整个滞空保持 1.0，32 匀速循环。
-        if (_jumpPhase == 1)
+        // 只修复跳跃基底。起跳和落地是一次性动作，绝不按帧重新播放。
+        if (JumpActive)
         {
-            var chJump = (Character*)_npc.Address;
-            if (Math.Abs(chJump->Timeline.OverallSpeed - 1f) > 0.01f)
-                chJump->Timeline.OverallSpeed = 1f;
-            return;   // base 维持起跳那帧的状态即可，31 叠在上面，≤0.1s 后切 32
+            HoldJumpBase();
+            return;
         }
 
         var character = (Character*)_npc.Address;
@@ -1072,31 +1157,29 @@ public sealed unsafe class NpcAnimator
                           && character->Timeline.BaseOverride == _lastWrittenBase;
 
         // ① 移动优先 —— 移动时绝不播表情（这就是"不允许边走边做"的物理保证）
+        if (!moving && (_resetSpeed || IsWalking))
+        {
+            character->Timeline.OverallSpeed = 1f;
+            _resetSpeed = false;
+        }
         if (moving)
         {
             var walk = LocomotionTimeline(gait);
             EnterLocomotionMode(character, walk);
             _lastWrittenBase = walk;
 
-            // ⚠️⚠️ v0.18.20 locomotion 起播踢（"换区后站笔直滑行"的修复）：
-            // slide-trace 实锤：L/D 同步、逻辑位置每帧都在写，她是"站着笔直平移"
-            // —— 走路动画压根没播。BaseOverride=13 每帧都在写（值没变不重写），
-            // 但一个刚重建绘制对象的角色，TimelineSequencer 里**没有任何在播的时间轴**
-            // —— BaseOverride 只决定"基底是哪条"，不负责"把它播起来"；
-            // 平时它看着正常，是因为召唤流程里有别的 PlayTimeline 把 sequencer 点着了。
-            // 所以照表情通路的成熟模式（_announcedTimeline 只播一次）给 locomotion
-            // 也加一发起播踢：每条时间轴只在起步时 PlayTimeline 一次，
-            // 之后照旧靠每帧 BaseOverride 补写维持 —— 不会出现"每帧重播=定格"。
-            //
-            // ⚠️ v0.18.21：只踢一次不够 —— 模型重建那 2 秒里我们写的每一脚都被冲掉，
-            // 而 _locoAnnounced 已经记账，再也不会补第二脚。现在"没留住"就再踢，
-            // 限频 0.5s（每帧踢 = 从第 0 帧重播 = 定格，绝不能那样）。
-            if (_locoAnnounced != walk || (!_lastWriteStuck && _locoKickCooldown <= 0f))
+            // 原生循环自行推进。丢槽只由 EnterLocomotionMode 补写，不能重播前半段。
+            // 自主状态下模型重建导致 sequencer 也停了，才允许限频重新启动。
+            if (_locoAnnounced != walk || (!ExternalMotion && !_lastWriteStuck
+                && _locoKickCooldown <= 0f && !TimelinePlaying))
             {
-                _locoAnnounced     = walk;
-                _locoKickCooldown  = 0.5f;
+                _locoAnnounced = walk;
+                _locoKickCooldown = 0.5f;
                 character->Timeline.TimelineSequencer.PlayTimeline(walk);
+                if (walk == RunTimeline) _runStarts++;
+                else _walkStarts++;
             }
+            else if (!_lastWriteStuck) _baseRepairs++;
 
             _locoTimeline = walk;
             _idleTimeline = 0;
@@ -1121,9 +1204,12 @@ public sealed unsafe class NpcAnimator
 
             // ⚠️ v0.17.2：起步那一帧要喂"参考步速"，否则真实速度≈0 →
             // 播放速度被压到下限 → 动画定格而人已经在位移（"做完动作再走会平移"）。
+            var playbackSpeed = ExternalMotion && speed < 0.25f
+                ? (gait == Gait.奔跑 ? ReferenceRunSpeed : ReferenceWalkSpeed)
+                : speed;
             ApplyPlaybackSpeed(_pendingStartingUp
                                    ? (gait == Gait.奔跑 ? ReferenceRunSpeed : ReferenceWalkSpeed)
-                                   : speed,
+                                   : playbackSpeed,
                                gait);
             _pendingStartingUp = false;
             return;
@@ -1175,6 +1261,9 @@ public sealed unsafe class NpcAnimator
             return;
         }
 
+        // 刚落地就要重试时让 33 播完这一帧，避免先写回默认待机基底。
+        if (ObstaclePending && _jumpPhase == 3) return;
+
         // ④ 待机 —— v0.18.60：姿势激活时**完全让位**（游戏表情管线在续循环段，
         // 我们再写 BaseOverride/PlayTimeline 会把它搅了）；否则默认待机基底。
         if (_poseEmoteActive)
@@ -1198,7 +1287,7 @@ public sealed unsafe class NpcAnimator
         // 不负责"把它播起来"。值变了（选中/换选/从移动回归）必须踢一次 PlayTimeline；
         // 写进去的值没留住（模型重建期被冲掉）就再踢，限频 0.5s 共用 _locoKickCooldown
         // —— 每帧踢 = 从第 0 帧重播 = 定格，绝不能那样。
-        if (_idleAnnounced != idle || (!_lastWriteStuck && _locoKickCooldown <= 0f))
+        if (_jumpPhase != 3 && (_idleAnnounced != idle || (!ExternalMotion && !_lastWriteStuck && _locoKickCooldown <= 0f)))
         {
             _idleAnnounced    = idle;
             _locoKickCooldown = 0.5f;
@@ -1216,6 +1305,9 @@ public sealed unsafe class NpcAnimator
     /// <summary>按人格挑一个小动作（自言自语时的肢体语言）。不同人格用不同的动作池，手感完全不同。</summary>
     public void PlayIdleGesture(int persona = -1)
     {
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
+        if (ObstaclePending) return;
         var pool = _idlePool;
         if (persona >= 0 && persona < _personaPools.Length && _personaPools[persona].Count > 0)
             pool = _personaPools[persona];
@@ -1228,7 +1320,7 @@ public sealed unsafe class NpcAnimator
         var name  = entry.Name ?? $"#{id}";
 
         // v0.18.54：待机小动作也走时长分档 —— 从池子里摇到"摇头"时同样只摇一次。
-        PlayByTimeline(id, name, NpcGesture.DurationFor(name));
+        PlayByTimeline(id, name, NpcGesture.DurationFor(name), idle: true);
     }
 
     private float   _verifyIn;
@@ -1267,6 +1359,18 @@ public sealed unsafe class NpcAnimator
     /// </summary>
     public void Silence()
     {
+        ClearPlayback();
+        ExternalTakeover = ExternalMotion = _lastWriteStuck = false;
+        _lastWrittenBase = 0;
+        _frozenFrames = Math.Max(_frozenFrames, 120);
+    }
+
+    private void ClearPlayback()
+    {
+        AfkSitActive = SuppressPoseAutoSwitch = false;
+        _locoAnnounced = _announcedTimeline = 0;
+        _pendingStartingUp = false;
+        _locoKickCooldown = 0;
         _remaining     = 0f;
         CurrentAction  = null;
         IsWalking      = false;
@@ -1291,7 +1395,8 @@ public sealed unsafe class NpcAnimator
         _poseFallbackBase = 0;
         _currentTimeline = 0;        // 对象可能是野指针，连 StopTimeline 都不能调，只清托管
         _idleAnnounced   = 0;        // v0.18.56：换区后待机④要重新起播
-        _frozenFrames  = Math.Max(_frozenFrames, 120);   // 顺带冻结 ~2 秒
+        _idleAction    = false;
+        ObstaclePending = false;
         _jumpHold      = 0f;
         _jumpPhase     = 0;
         _jumpPhaseT    = 0f;
@@ -1306,6 +1411,10 @@ public sealed unsafe class NpcAnimator
     /// <summary>每帧调用：动作到时间就恢复待机；顺便做动画自检。</summary>
     public void Update(float deltaTime)
     {
+        // 外部接管中（v0.18.69.32）：姿势计时 / 跳跃切换先停，别往里写动画。
+        if (ExternalTakeover)
+            return;
+
         // 换区冻结期：连只读的原生访问都不做（对象可能是野指针）。
         if (Frozen)
         {
@@ -1316,8 +1425,8 @@ public sealed unsafe class NpcAnimator
         VerifyAnimation(deltaTime);
 
         // 跳跃占有窗口倒计时（v0.18.8）
-        if (_jumpHold > 0f)
-            _jumpHold -= deltaTime;
+        if (_jumpHold > 0f && (_jumpHold -= deltaTime) <= 0f)
+            _jumpPhase = 0;
 
         // v0.18.21：locomotion 起播踢的限频计时（没留住时最多每 0.5s 补一脚）。
         if (_locoKickCooldown > 0f)
@@ -1369,6 +1478,11 @@ public sealed unsafe class NpcAnimator
             }
         }
 
+        // 站立跟跳时 IsWalking 为 false。落地后立即允许走跑，待机起播稍后恢复，避免盖掉 33。
+        if (_jumpPhase == 3 && (!ObstaclePending && IsWalking || (_jumpPhaseT += deltaTime) >= .15f))
+            _jumpPhase = 0;
+        if (_jumpPhase != 0) return;
+
         // v0.18.59：停止移动满「放松等待时间」才进入待机姿势（要在 _remaining 早退之前跑，计时才连续）。
         UpdateIdleAutoRandom(deltaTime);
 
@@ -1413,7 +1527,7 @@ public sealed unsafe class NpcAnimator
     private void UpdateIdleAutoRandom(float deltaTime)
     {
         // 挂机模式：坐姿不许被姿势系统换掉，整个自动切换冻结（计时不清零，退出挂机后照常续）。
-        if (SuppressPoseAutoSwitch)
+        if (SuppressPoseAutoSwitch || ObstaclePending)
             return;
 
         if (IsWalking)
@@ -1575,6 +1689,8 @@ public sealed unsafe class NpcAnimator
     /// </summary>
     public bool Stop()
     {
+        if (ExternalTakeover) return false;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
         var wasPlaying = _remaining > 0f || IsBusy;
 
         // ⚠️ 幂等守卫（v0.17.6）：已经是干净状态就**一个原生字段都不碰**。
@@ -1768,45 +1884,69 @@ public sealed unsafe class NpcAnimator
     /// </summary>
     public bool HasJumpAnim => JumpTimeline != 0;
 
-    /// <summary>
-    /// 播跳跃动画。<b>刻意不走表情通路（AnimLock + _remaining）</b>：
-    /// 跳跃期间她必须继续水平移动（不然跳了个寂寞），而表情通路会触发
-    /// "动作中不许移动"的铁律。这里直接走移动通路（Normal + BaseOverride = jump），
-    /// 落地后 SetWalking 会把 BaseOverride 切回走/跑，自动恢复，零特殊状态。
-    /// </summary>
+    /// <summary>起跳前撤下自己播的待机，31 和 33 始终只播一次。</summary>
     public void PlayJump()
     {
-        if (_npc is not { IsAlive: true } || Frozen || JumpTimeline == 0)
+        if (_npc is not { IsAlive: true } || Frozen || ExternalTakeover || JumpTimeline == 0)
             return;
 
-        // ⚠️⚠️ v0.18.10：31/33 是**一次性动作**，走 TimelineSequencer 叠加播放，
-        // 绝不能进 BaseOverride —— BaseOverride 的语义是**循环**，一次性动作放进去
-        // 会反复从头重播 = 用户实测的"起跳落地动作一直在抽搐"。
-        // 32（空中/掉落）是可循环的姿态，继续留在 BaseOverride（见 PlayJumpFall）。
-        // 起跳阶段不锁权威：BaseOverride 继续由正常流程维持（走路/待机），31 叠在上面播。
         var character = (Character*)_npc.Address;
-
-        // 清掉上一跳的 sequencer 残留（如还没播完的 33）
         if (_jumpSeqTimeline != 0)
             character->StopTimeline(_jumpSeqTimeline);
 
+        var interrupted = BeginTakeoff();
+        if (interrupted != 0)
+            character->StopTimeline(interrupted);
         character->Timeline.TimelineSequencer.PlayTimeline(JumpTimeline);
         _jumpSeqTimeline = JumpTimeline;
-        _jumpSeqSeen     = false;   // 重新开始槽位轮询（v0.18.12）
-        _jumpApexSeen    = false;   // v0.18.13：物理到顶标记一并复位
-
-        TraceJump("31 起跳");
-
-        _jumpPhase  = 1;
-        _jumpPhaseT = 0f;
-        _jumpHold   = 0f;
+        TraceJump($"31 起跳 base={_lastWrittenBase} 撤下={interrupted}");
     }
 
-    /// <summary>切到空中/掉落时间轴（32）。v0.18.11：起跳 0.2 秒后即切（不再等到到顶下落）。</summary>
+    // 只撤掉 SNPC 记录的身体动作。保留用户的姿势选择、语音和口型，落地后重新计时。
+    private ushort BeginTakeoff()
+    {
+        var interrupted = _idleTimeline;
+        if (_idleAction && _remaining > 0f)
+        {
+            interrupted = _currentTimeline;
+            _remaining = _verifyIn = 0f;
+            _currentTimeline = _announcedTimeline = 0;
+            CurrentAction = null;
+            _npc!.IsPlayingAction = false;
+        }
+        _idleAction = false;
+        _idleTimeline = _idleAnnounced = _poseFallbackBase = 0;
+        ActiveIdleEmoteRowId = 0;
+        _idleAutoTimer = 0f;
+        _relaxed = false;
+
+        _jumpSeqSeen = _jumpApexSeen = false;
+        _jumpPhase = 1;
+        _jumpPhaseT = _jumpHold = 0f;
+        HoldJumpBase();
+        return interrupted;
+    }
+
+    private void HoldJumpBase()
+    {
+        var character = (Character*)_npc!.Address;
+        if (MathF.Abs(character->Timeline.OverallSpeed - 1f) > .01f)
+            character->Timeline.OverallSpeed = 1f;
+
+        // 行走起跳沿用原步态过渡。站立时从第一帧就用空中循环托住 31，
+        // 防止默认待机或 /pose 循环在起跳动作下方继续生效。
+        if (_jumpPhase == 1 && IsWalking) return;
+        EnterLocomotionMode(character, JumpFallTimeline);
+        _lastWrittenBase = JumpFallTimeline;
+    }
+
+    /// <summary>31 播完或到达 0.07 秒上限后切入空中循环。</summary>
     public void PlayJumpFall()
     {
         if (_npc is not { IsAlive: true } || Frozen || _jumpPhase is not (1 or 2) || JumpFallTimeline == 0)
             return;
+
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
 
         // 空中：32 进 BaseOverride（可长驻姿态），并锁权威——走路/待机不能把它顶回去；
         // 落地时 PlayJumpLand 解锁。
@@ -1819,16 +1959,18 @@ public sealed unsafe class NpcAnimator
             _jumpSeqTimeline = 0;
         }
 
-        EnterLocomotionMode(character, JumpFallTimeline);
         _jumpPhase = 2;
+        HoldJumpBase();
         _jumpHold  = 2.0f;
     }
 
-    /// <summary>播落地动画（33）。一次性叠加，播完自然结束，无需锁定（v0.18.10）。</summary>
+    /// <summary>落地动画只播一次。移动可直接接管，站定则暂缓待机重播。</summary>
     public void PlayJumpLand()
     {
-        if (_npc is not { IsAlive: true } || Frozen || _jumpPhase == 0 || JumpLandTimeline == 0)
+        if (_npc is not { IsAlive: true } || Frozen || !JumpActive || JumpLandTimeline == 0)
             return;
+
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
 
         var character = (Character*)_npc.Address;
         if (_jumpSeqTimeline != 0)
@@ -1837,11 +1979,15 @@ public sealed unsafe class NpcAnimator
             _jumpSeqTimeline = 0;
         }
         character->Timeline.TimelineSequencer.PlayTimeline(JumpLandTimeline);
-        _jumpSeqTimeline = JumpLandTimeline;
-        _jumpPhase = 0;   // 立刻交还权威：base 恢复走路/待机，33 叠在上面播完
-        _jumpHold  = 0f;
-
+        BeginLanding();
         TraceJump("33 落地");
+    }
+
+    private void BeginLanding()
+    {
+        _jumpSeqTimeline = JumpLandTimeline;
+        _jumpPhase = 3;
+        _jumpPhaseT = _jumpHold = 0f;
     }
 
     /// <summary>
@@ -1863,7 +2009,7 @@ public sealed unsafe class NpcAnimator
         }
     }
 
-    /// <summary>跳跃动画的剩余占有时间（&gt;0 时 ApplyAuthority 不写任何 locomotion，v0.18.8）。</summary>
+    /// <summary>空中循环的最长占用时间，正常情况下由落地回调提前结束。</summary>
     private float _jumpHold;
 
     /// <summary>跳跃动画相位：0 无 / 1 起跳(31) / 2 空中下落(32) / 3 落地(33)（v0.18.9）。</summary>
@@ -2001,6 +2147,8 @@ public sealed unsafe class NpcAnimator
         if (_npc is not { IsAlive: true } || Frozen)   // 换区冻结期不记账也不写
             return;
 
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
         // 用"这一帧还有没有速度"决定是否在动 —— 不能只听 walking 标志：
         // 到达目标 / 减速时 walking 会逐帧抖动（true ↔ false 来回切），
         // 动画跟着它切就会出现"一帧有走路、一帧是待机"（v0.16.3 的老毛病）。
@@ -2103,6 +2251,9 @@ public sealed unsafe class NpcAnimator
         if (_npc is not { IsAlive: true } || Frozen)   // 换区冻结期不写任何原生动画字段
             return;
 
+        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
+
+        if (_jumpPhase != 0) dir = 0;
         var wanted = dir < 0 ? TurnLeftTimeline
                    : dir > 0 ? TurnRightTimeline
                              : (ushort)0;

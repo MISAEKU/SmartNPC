@@ -66,9 +66,6 @@ internal static class BrainTuning
     /// <summary>是否允许她自言自语。</summary>
     public const bool AutoChatter = true;
 
-    /// <summary>她说的话是否显示在聊天栏。</summary>
-    public const bool ShowInChat = true;
-
     /// <summary>行为系统总开关。</summary>
     public const bool BehaviourEnabled = true;
 
