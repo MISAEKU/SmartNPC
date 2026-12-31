@@ -11,7 +11,7 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>配置结构版本。以后加字段时递增，用于迁移。</summary>
     public int Version { get; set; } = 7;
     // 独立开关，旧配置升级后仍按原单人行为运行。
-    public bool SocialEnabled { get; set; }
+    public bool SocialEnabled { get; set; } = true;
     public bool JoinSocial { get; set; } = true;
     public bool SocialRain { get; set; } = true;
     public bool SocialAfterRain { get; set; } = true;
@@ -23,16 +23,16 @@ public sealed class Configuration : IPluginConfiguration
     public bool SocialRest { get; set; } = true;
     public bool SocialPraise { get; set; } = true;
     public bool SocialGestures { get; set; } = true;
-    public int SocialMinSeconds { get; set; } = 120;
-    public int SocialMaxSeconds { get; set; } = 240;
+    public int SocialMinSeconds { get; set; } = 30;
+    public int SocialMaxSeconds { get; set; } = 1800;
     public bool FollowEnabled { get; set; } = true;
-    public bool MirrorPlayerJump { get; set; } = true;
+    public bool MirrorPlayerJump { get; set; } = false;
     public bool AvoidRepeatedLines { get; set; } = true;
     public bool AllowJump { get; set; } = true;
     public bool IdleActions { get; set; } = true;
     public bool ExternalControlEnabled { get; set; } = true;
     // 主动上报与观察外部控制分开，旧配置升级后保持不发送。
-    public bool ShareSlappyActor { get; set; }
+    public bool ShareSlappyActor { get; set; } = true;
 
     internal bool OfferToSlappy(SubNpcSetting? slot = null)
         => (slot?.ExternalControlEnabled ?? ExternalControlEnabled)
@@ -77,10 +77,10 @@ public sealed class Configuration : IPluginConfiguration
     // ───────────────────────── 移动与站位 ─────────────────────────
 
     /// <summary>常态跟随时站在玩家身后多远（米）。</summary>
-    public float FollowBehind { get; set; } = 1.8f;
+    public float FollowBehind { get; set; } = 0.16f;
 
     /// <summary>常态跟随时的侧移（米）。偏一点才像"跟着"而不像"贴着"。</summary>
-    public float SideOffset { get; set; } = 0.8f;
+    public float SideOffset { get; set; } = -0.58f;
 
     /// <summary>仅保留 .45 配置供回退。跟随不再使用召唤偏移。</summary>
     public bool FollowFromSpawn { get; set; }
@@ -93,20 +93,20 @@ public sealed class Configuration : IPluginConfiguration
     }
 
     internal const float MaxFollowHeight = 30f;
-    internal const float DefaultFollowHeight = 5f;
+    internal const float DefaultFollowHeight = 7.5f;
     public float FollowHeightLimit { get; set; } = DefaultFollowHeight;
     internal const float MaxFollowRadius = 3f;
     /// <summary>跟随站位周围允许自然偏离的水平半径。0 保留原站位修正。</summary>
-    public float FollowRadius { get; set; } = .8f;
+    public float FollowRadius { get; set; } = 2.5f;
 
     /// <summary>超过这个距离就直接瞬移过去（米）。</summary>
-    public float TeleportDistance { get; set; } = 14f;
+    public float TeleportDistance { get; set; } = 30f;
 
     /// <summary>行走速度（米/秒）。FFXIV 玩家步行约 2.2。</summary>
     public float WalkSpeed { get; set; } = 2.2f;
 
     /// <summary>奔跑速度（米/秒）。FFXIV 玩家跑步约 4.5。</summary>
-    public float RunSpeed { get; set; } = 4.6f;
+    public float RunSpeed { get; set; } = 7.3f;
 
     /// <summary>加速度（米/秒²）。</summary>
     public float Acceleration { get; set; } = 7.5f;
@@ -124,7 +124,7 @@ public sealed class Configuration : IPluginConfiguration
     /// 行为系统总开关（参考 TRUST 亲信战友的那套行为层次）。
     /// 关掉后退回"纯跟随"：一直站在身后，到位就站定，不会自己走开。
     /// </summary>
-    public bool BehaviourEnabled { get; set; } = true;
+    public bool BehaviourEnabled { get; set; } = false;
 
     // ───────────────────────── 挂机模式 ─────────────────────────
 
@@ -138,20 +138,20 @@ public sealed class Configuration : IPluginConfiguration
     public bool AfkModeEnabled { get; set; } = true;
 
     /// <summary>玩家无操作多少秒进入挂机模式。<b>1 秒 ~ 1 小时（3600 秒）</b>，默认 300 = 5 分钟。</summary>
-    public float AfkTimeoutSeconds { get; set; } = 300f;
+    public float AfkTimeoutSeconds { get; set; } = 2739f;
 
     /// <summary>被拉开超过这个距离就<b>跑</b>着追（米）。</summary>
-    public float RunDistance { get; set; } = 7.5f;
+    public float RunDistance { get; set; } = 5.3f;
 
     /// <summary>回到这个距离以内才降回<b>走</b>（米）。比 <see cref="RunDistance"/> 小，
     /// 这个差值就是迟滞带 —— 没有它她会在边界反复横跳。</summary>
-    public float WalkDistance { get; set; } = 4f;
+    public float WalkDistance { get; set; } = 1.4f;
 
     /// <summary>超过这个距离说明跟丢了，直接追并取消当前目标（米）。</summary>
-    public float StrayDistance { get; set; } = 13f;
+    public float StrayDistance { get; set; } = 17.8f;
 
     /// <summary>近到这个距离以内算"到位"，转入待机（米）。</summary>
-    public float ArriveDistance { get; set; } = 2.6f;
+    public float ArriveDistance { get; set; } = 1.2f;
 
     // 与水平容差同时满足才到位。跟随落差上限只决定哪些地形可以跨过。
     internal const float DefaultVerticalArriveDistance = 1f;
@@ -163,16 +163,16 @@ public sealed class Configuration : IPluginConfiguration
     public float SecondaryArriveDistance { get; set; }
 
     /// <summary>游荡最远能走多远（米，相对锚点）。</summary>
-    public float RoamRange { get; set; } = 7f;
+    public float RoamRange { get; set; } = 6f;
 
     /// <summary>
     /// 速度倍率（v0.13.0）。基速本身已经改成**跟随本地玩家的实测速度**，
     /// 这个只用于微调：1 = 与你完全同速，调高一点追上来更利索。
     /// </summary>
-    public float SpeedScale { get; set; } = 1f;
+    public float SpeedScale { get; set; } = 1.05f;
 
     /// <summary>游荡至少要离开玩家多远（米）。</summary>
-    public float RoamMin { get; set; } = 2f;
+    public float RoamMin { get; set; } = 0.5f;
 
     /// <summary>待机时随机插小动作的间隔下限（秒）。</summary>
     /// <summary>
@@ -201,20 +201,20 @@ public sealed class Configuration : IPluginConfiguration
     /// <para>⚠️ 「始终不注视玩家」（<see cref="NeverGazeAtPlayer"/>）优先级最高，
     /// 勾选后本开关与移动闸门全部失效。</para>
     /// </summary>
-    public bool AlwaysGazeAtPlayer { get; set; } = true;
+    public bool AlwaysGazeAtPlayer { get; set; } = false;
 
     // ── 自然张望参数（v0.18.34，面板可热调）──
     // 「始终注视玩家」不勾选时生效：按 GazeLookPercent 的时间占比在看你/移开视线，
     // 每段时长在对应区间内随机。整段保持、不逐帧重掷。
 
     /// <summary>自然张望：多少比例的时间在看你（**%**，其余移开视线）。</summary>
-    public float GazeLookPercent { get; set; } = 60f;
+    public float GazeLookPercent { get; set; } = 80f;
 
     /// <summary>自然张望：一次"在看你"的最短时长（秒）。</summary>
-    public float GazeLookMin { get; set; } = 10f;
+    public float GazeLookMin { get; set; } = 15f;
 
     /// <summary>自然张望：一次"在看你"的最长时长（秒）。</summary>
-    public float GazeLookMax { get; set; } = 20f;
+    public float GazeLookMax { get; set; } = 72f;
 
     /// <summary>自然张望：一次"移开视线"的最短时长（秒）。</summary>
     public float GazeAwayMin { get; set; } = 5f;
@@ -297,13 +297,13 @@ public sealed class Configuration : IPluginConfiguration
     /// </summary>
     public float BalloonSeconds { get; set; } = 4f;
 
-    public float IdleGestureMin { get; set; } = 6f;
+    public float IdleGestureMin { get; set; } = 31f;
 
     /// <summary>待机时随机插小动作的间隔上限（秒）。</summary>
-    public float IdleGestureMax { get; set; } = 15f;
+    public float IdleGestureMax { get; set; } = 180f;
 
     /// <summary>待机多久之后她会环顾一下（秒）。</summary>
-    public float LookAroundAfter { get; set; } = 20f;
+    public float LookAroundAfter { get; set; } = 14f;
 
     /// <summary>
     /// 玩家静止这么久之后她会过来搭话（秒）。<b>0 = 不主动搭话</b>。
@@ -316,7 +316,7 @@ public sealed class Configuration : IPluginConfiguration
     // ───────────────────────── 人格与对话 ─────────────────────────
 
     /// <summary>她的名字。</summary>
-    public string NpcName { get; set; } = "缇娅";
+    public string NpcName { get; set; } = string.Empty;
 
     /// <summary>人格（对应 <c>NpcBrain.Persona</c> 的枚举值：女性 0～3，男性 4～7）。</summary>
     public int Persona { get; set; } = 1;
@@ -327,7 +327,7 @@ public sealed class Configuration : IPluginConfiguration
     /// 她怎么称呼<b>玩家</b>。台词里写的是 <c>{{称谓}}</c>，出口替换成这个值。
     /// 留空 = 回退到 <c>NpcLines.DefaultTitle</c>（「主人」）。
     /// </summary>
-    public string PlayerTitle { get; set; } = "主人";
+    public string PlayerTitle { get; set; } = string.Empty;
 
     /// <summary>天气变了说一句（晴 / 雨 / 雪）。</summary>
     public bool WeatherLines { get; set; } = true;
@@ -358,8 +358,8 @@ public sealed class Configuration : IPluginConfiguration
     ///
     /// <para>0 = 不冷却（回到 v0.18.50 的老手感）。建议 10~30 秒。</para>
     /// </summary>
-    public float LineCooldownSeconds { get; set; } = 12f;
-    public float LineCooldownMaxSeconds { get; set; } = 24f;
+    public float LineCooldownSeconds { get; set; } = 50f;
+    public float LineCooldownMaxSeconds { get; set; } = 610f;
     internal const float MaxLineIntervalSeconds = 30 * 60;
 
     /// <summary>
@@ -370,7 +370,7 @@ public sealed class Configuration : IPluginConfiguration
     /// <para>v0.18.52：下限放宽到 <b>0.05 米</b>（用户要求）——
     /// 想让她"几乎贴上了才开口"就往小调。</para>
     /// </summary>
-    public float CloseTouchDistance { get; set; } = 2f;
+    public float CloseTouchDistance { get; set; } = 0.05f;
 
     /// <summary>
     /// 台词配上肢体动作的概率（**%**，v0.18.51）。
@@ -383,7 +383,7 @@ public sealed class Configuration : IPluginConfiguration
     public float GestureChancePercent { get; set; } = 60f;
 
     /// <summary>两个肢体动作之间的最小间隔（秒，v0.18.51）。调大 = 她更安静。</summary>
-    public float GestureMinGapSeconds { get; set; } = 6f;
+    public float GestureMinGapSeconds { get; set; } = 0f;
 
     /// <summary>
     /// 说话时<b>嘴巴开合</b>（v0.18.53）。
@@ -398,7 +398,7 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>
     /// 嘴巴开合一次的时间（秒，v0.18.53）。调小 = 嘴动得快（像急急地说）。
     /// </summary>
-    public float LipFlapSeconds { get; set; } = 0.16f;
+    public float LipFlapSeconds { get; set; } = 0.17f;
 
     /// <summary>
     /// 玩家<b>选中她</b>并对她做表情动作时，她回一句（v0.18.53）。
@@ -428,7 +428,7 @@ public sealed class Configuration : IPluginConfiguration
     /// 副本 / 特殊天气（妖雾、极光之类）也开口（v0.18.51）。
     /// 默认关 —— 在没有雨的副本里喊"下雨了"很出戏；打开后会沿用那个名词说一句。
     /// </summary>
-    public bool SpecialWeatherLines { get; set; }
+    public bool SpecialWeatherLines { get; set; } = true;
 
     /// <summary>
     /// 手动钉死艾欧泽亚小时（-1 = 用<b>游戏内</b>时间自动算）。
@@ -479,7 +479,7 @@ public sealed class Configuration : IPluginConfiguration
     public bool IdleAutoRandom { get; set; }
 
     /// <summary>放松等待时间（秒）：停止移动后，站立不动满这么久就进入姿势（下限 0 = 立即）。</summary>
-    public float IdleRelaxSeconds { get; set; } = 15f;
+    public float IdleRelaxSeconds { get; set; } = 1f;
 
     /// <summary>
     /// v0.18.66：随机姿势切换间隔（秒）——「自动随机」开着时，进入姿势后<b>每隔多久自己换一个</b>。
@@ -487,10 +487,10 @@ public sealed class Configuration : IPluginConfiguration
     /// （v0.18.64~65 两者共用 Relax 值，用户把 Relax 调小后起手动画每 3 秒重播一次，
     /// 实测表现就是"进入动画重复两三次"。实际生效下限 5 秒。）
     /// </summary>
-    public float IdleSwitchSeconds { get; set; } = 20f;
+    public float IdleSwitchSeconds { get; set; } = 25f;
 
     /// <summary>走路动画播放速度微调（1 = 按实际移动速度自动匹配）。</summary>
-    public float WalkSpeedScale { get; set; } = 1f;
+    public float WalkSpeedScale { get; set; } = 1.023f;
 
     /// <summary>
     /// 手填的行走时间轴行号（0 = 用自动发现的结果）。
@@ -517,13 +517,13 @@ public sealed class Configuration : IPluginConfiguration
     public float StuckTime { get; set; } = 0.35f;
 
     /// <summary>绕行持续多久（秒）。</summary>
-    public float DetourDuration { get; set; } = 1.1f;
+    public float DetourDuration { get; set; } = 0.4f;
 
     /// <summary>绕行时斜着走多远（米）。</summary>
     public float DetourLength { get; set; } = 2.6f;
 
     /// <summary>两次绕行之间的冷却（秒）。</summary>
-    public float DetourCooldown { get; set; } = 0.8f;
+    public float DetourCooldown { get; set; } = 0.3f;
 
 
     // ───────────────────────── 其他 ─────────────────────────
@@ -537,16 +537,16 @@ public sealed class Configuration : IPluginConfiguration
     // ───────────────────────── 细则参数（v0.17.0 起面板可调）─────────────────────────
 
     /// <summary>头 / 眼能转到的最大角度（**度**）。超过才可能触发"转身追 / 干脆不看"。</summary>
-    public float HeadTurnLimitDeg { get; set; } = 66f;
+    public float HeadTurnLimitDeg { get; set; } = 120f;
 
     /// <summary>超转幅时选择"转身追"的概率（**%**），其余为"干脆不看"。</summary>
-    public float TurnChancePercent { get; set; } = 80f;
+    public float TurnChancePercent { get; set; } = 90f;
 
     /// <summary>高低差超过这个值（米）才允许瞬移。调大 = 更少瞬移、更多自己爬。</summary>
-    public float TeleportHeight { get; set; } = 20f;
+    public float TeleportHeight { get; set; } = 10f;
 
     /// <summary>转身动作的播放速度倍率（1 = 正常）。</summary>
-    public float TurnPlaybackSpeed { get; set; } = 1f;
+    public float TurnPlaybackSpeed { get; set; } = 1.61f;
 
     /// <summary>
     /// 她到位进入待机后，玩家离开她超过这个距离（米）就重新跟随（v0.17.6）。
@@ -555,7 +555,7 @@ public sealed class Configuration : IPluginConfiguration
     /// 而是看<b>玩家离她多远</b>。这个距离可以自定义：调小 = 玩家刚起步她就跟，
     /// 调大 = 允许玩家自己先走一段。
     /// </summary>
-    public float FollowAgainDistance { get; set; } = 2.8f;
+    public float FollowAgainDistance { get; set; } = 2.3f;
 
     /// <summary>
     /// 换区后自动重新召唤（v0.17.8）。
@@ -597,7 +597,7 @@ public sealed class Configuration : IPluginConfiguration
     /// <b>&gt;1 = 落后时追得更凶</b>（奔跑提速、迟滞带外行走也提速，上限压在跑走分界之下不会横跳）；
     /// &lt;1 = 更松弛。建议 1.0~1.5，太高会显得她一刻不停地怼着你。
     /// </summary>
-    public float FollowStrength { get; set; } = 1.25f;
+    public float FollowStrength { get; set; } = 1.53f;
 
     /// <summary>
     /// 正在移动时不允许自动插小动作 / 说话（v0.17.3）。
@@ -728,13 +728,8 @@ public sealed class Configuration : IPluginConfiguration
         // ── 副 NPC 槽位（v0.18.69.22）：始终补齐 3 槽，缺的字段安全回退默认值 ──
         // 旧配置没有 SubNpcs → 反序列化成空列表 → 这里补齐；三槽默认侧向站位错开
         // （不然三个副 NPC 会和主 NPC 叠在同一格）。
-        float[] defaultSides = [-1.6f, 1.6f, -2.8f];
         while (SubNpcs.Count < SubNpcSlotCount)
-            SubNpcs.Add(new SubNpcSetting
-            {
-                FollowSide   = defaultSides[SubNpcs.Count % defaultSides.Length],
-                FollowBehind = 2.4f,
-            });
+            SubNpcs.Add(new SubNpcSetting());
         if (SubNpcs.Count > SubNpcSlotCount)
             SubNpcs.RemoveRange(SubNpcSlotCount, SubNpcs.Count - SubNpcSlotCount);
 
@@ -878,7 +873,7 @@ public sealed class SubNpcSetting
     public string GlamourerDesignName { get; set; } = string.Empty;
 
     /// <summary>她怎么称呼玩家（台词里的 {{称谓}}，留空 = 默认「主人」）。</summary>
-    public string PlayerTitle { get; set; } = "主人";
+    public string PlayerTitle { get; set; } = string.Empty;
 
     /// <summary>待机姿势（玩家 /pose 的姿势序号，0 = 游戏默认待机）。</summary>
     public int IdleEmoteRowId { get; set; }
@@ -887,10 +882,10 @@ public sealed class SubNpcSetting
     public string IdleEmoteName { get; set; } = string.Empty;
 
     /// <summary>跟随站位：相对玩家的侧向偏移（米）。三槽默认错开，避免叠在同一格。</summary>
-    public float FollowSide { get; set; } = -1.6f;
+    public float FollowSide { get; set; } = 0.4f;
 
     /// <summary>跟随站位：站在玩家身后多远（米）。</summary>
-    public float FollowBehind { get; set; } = 2.4f;
+    public float FollowBehind { get; set; } = 0.27f;
 
     // ── v0.18.69.23：以下全部与主 NPC 同名设置语义一致，但只作用于这个槽位 ──
 
@@ -904,11 +899,11 @@ public sealed class SubNpcSetting
     public int MaxIdleSeconds { get; set; } = 40;
 
     /// <summary>两句台词之间的全局最短间隔（秒，0 = 不冷却）。</summary>
-    public float LineCooldownSeconds { get; set; } = 12f;
-    public float LineCooldownMaxSeconds { get; set; } = 24f;
+    public float LineCooldownSeconds { get; set; } = 50f;
+    public float LineCooldownMaxSeconds { get; set; } = 120f;
 
     /// <summary>贴到多近算「被靠近」（米）。</summary>
-    public float CloseTouchDistance { get; set; } = 2f;
+    public float CloseTouchDistance { get; set; } = 0.05f;
 
     /// <summary>对玩家的状态有反应（战斗 / 劳作 / 久站 / 落后时开口）。</summary>
     public bool SceneReactions { get; set; } = true;
@@ -920,7 +915,7 @@ public sealed class SubNpcSetting
     public bool WeatherNameLines { get; set; } = true;
 
     /// <summary>副本 / 特殊天气也开口。</summary>
-    public bool SpecialWeatherLines { get; set; }
+    public bool SpecialWeatherLines { get; set; } = true;
 
     /// <summary>时段变了说一句。</summary>
     public bool DayPhaseLines { get; set; } = true;
@@ -938,13 +933,13 @@ public sealed class SubNpcSetting
     public bool EmoteReactions { get; set; } = true;
 
     /// <summary>站立够久后自动随机换一个站立姿势。</summary>
-    public bool IdleAutoRandom { get; set; }
+    public bool IdleAutoRandom { get; set; } = true;
 
     /// <summary>放松等待时间（秒）：停下后多久首次进入姿势。</summary>
-    public float IdleRelaxSeconds { get; set; } = 15f;
+    public float IdleRelaxSeconds { get; set; } = 1f;
 
     /// <summary>随机姿势切换间隔（秒）。</summary>
-    public float IdleSwitchSeconds { get; set; } = 20f;
+    public float IdleSwitchSeconds { get; set; } = 25f;
 
     /// <summary>语音与气泡跟随主 NPC 的设置（true 时下面的语音/气泡字段不生效）。</summary>
     public bool VoiceInherit { get; set; } = true;
@@ -968,7 +963,7 @@ public sealed class SubNpcSetting
     public float BalloonSeconds { get; set; } = 4f;
 
     /// <summary>台词配动作的概率（**%**。最小间隔是全局节奏，主面板调）。</summary>
-    public float GestureChancePercent { get; set; } = 72f;
+    public float GestureChancePercent { get; set; } = 60f;
 
     // ── v0.18.69.23 二轮：跟随/瞬移/绕障/游荡/口型覆盖（可空，null = 跟随主 NPC 的设置）──
     // 与主 NPC 面板同名的旋钮这里都有；勾「跟随主」时用主配置值，取消勾选后本槽独立。

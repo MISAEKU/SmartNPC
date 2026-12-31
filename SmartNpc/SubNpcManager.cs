@@ -925,8 +925,6 @@ public sealed unsafe class SubNpcManager
         rt.Motion.ReportStall(_log, slot + 1, territory, goal, delta);
         if (rt.Motion.JustReleased) rt.Behaviour.Reset();
 
-        var turning = !rt.Motion.IsMoving && rt.Motion.TurningInPlace;
-        rt.Animator.SetTurning(turning ? rt.Motion.TurnDirection : 0);
         rt.Animator.SetWalking(rt.Motion.IsMoving, rt.Motion.CurrentSpeed, rt.Motion.CurrentGait);
         rt.Afk.ApplyPose(rt.Animator, delta, _log, slot + 1);
         rt.Animator.ApplyAuthority(rt.Motion.IsMoving, rt.Motion.CurrentSpeed, rt.Motion.CurrentGait);

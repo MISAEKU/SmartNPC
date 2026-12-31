@@ -431,7 +431,7 @@ internal sealed class NpcSocial
         SilenceAutomatic();
         Look(a, b);
         Look(b, a);
-        if (c.Wait > 0 || a.Animator.IsBusy || b.Animator.IsBusy
+        if (c.Wait > 0 || a.Animator.IsBusy || b.Animator.IsBusy || a.Animator.IsTurning || b.Animator.IsTurning
             || NpcBalloon.Active(a.Npc.Address) || NpcBalloon.Active(b.Npc.Address)
             || !a.Motion.FacingCompanion(a.Position) || !b.Motion.FacingCompanion(b.Position)) return;
         if (c.Next >= c.Length || c.Script.Line(c.Next) is not { } line)

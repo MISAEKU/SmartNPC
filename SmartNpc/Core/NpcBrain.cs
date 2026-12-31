@@ -50,7 +50,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
     public Persona CurrentPersona { get; set; } = Persona.元气;
 
     /// <summary>她的名字（显示在气泡与名牌上）。</summary>
-    public string Name { get; set; } = "缇娅";
+    public string Name { get; set; } = "";
 
     /// <summary>
     /// 玩家称谓（v0.18.50）。台词里写 <c>{{称谓}}</c>，出口替换成这个值。
@@ -286,7 +286,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         // 匹配上了还要再过"命中概率"与"最小间隔"两道闸，不会句句比划。
         //
         // ⚠️ v0.17.4 沿用：「移动中不做动作」开着且她正在走 → 只说话不比划（推迟到停下）。
-        if (session == null && !SuppressGestureAndChatter && !animator.ExternalTakeover)
+        if (session == null && !SuppressGestureAndChatter && !animator.ExternalTakeover && !animator.IsTurning)
         {
             var gesture = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride, poolTemplate);
             if (gesture is not null)

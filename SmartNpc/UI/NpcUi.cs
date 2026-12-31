@@ -266,6 +266,7 @@ internal static class NpcUi
         internal const string Gaze = "关闭后，按下方的概率和时长看你。";
         internal const string Never = "勾选后，其他注视设置暂时失效。";
         internal const string TurnLimit = "超过这个角度时，NPC 需要转身才能继续看你。";
+        internal const string TurnSpeed = "调整原地转身的踱步快慢，不改变身体转向速度。只有头眼转动时不迈步。";
         internal const string TurnChance = "超过转头角度时，按这个概率转身，否则移开视线。";
         internal const string Lips = "说话时可以同时做表情动作。";
         internal const string LipSpeed = "时间越短，嘴动得越快。";

@@ -104,7 +104,7 @@ public sealed unsafe partial class NpcMotion
     /// <summary>速度倍率（配置里的「速度倍率」）。1 = 与玩家完全同速。</summary>
     public float SpeedScale { get; set; } = 1f;
 
-    /// <summary>本帧的转身角速度（弧度/秒，带符号）。转身动作靠它判断"她在转吗、往哪转、转多快"。</summary>
+    /// <summary>本帧身体角速度（弧度/秒，带符号）。</summary>
     public float YawRate { get; private set; }
 
     /// <summary>
@@ -122,20 +122,11 @@ public sealed unsafe partial class NpcMotion
 
     // ── 转向 ──
 
-    /// <summary>最大转向角速度（米/秒→弧度/秒）。见 <see cref="MotionTuning.TurnRate"/>。</summary>
-
     /// <summary>朝向缓强度：站定时转身比移动中略慢一点（更稳）。</summary>
     private const float TurnStiffness = 6f;
 
-    /// <summary>
-    /// 触发「转身动作」所需的最小站定转身角（弧度，约 29°）。
-    /// 小于它的小幅转正仍用平滑旋转（免得转一点就硬播转身动画），
-    /// 大于它才播转身动画 —— 这正是用户要的"旋转得有动作"。
-    /// </summary>
-    private const float TurnAnimMinAngle = 0.5f;
-
-    /// <summary>站定时是否正在做明显的原地转身（供动画层决定是否播转身动作）。</summary>
-    public bool TurningInPlace { get; private set; }
+    /// <summary>本帧确实在原地转动了身体。头眼朝向和还差多少角度不参与判断。</summary>
+    public bool TurningInPlace => TurnDirection != 0;
 
     /// <summary>原地转身的转向：&lt; 0 左转，&gt; 0 右转。</summary>
     public int TurnDirection { get; private set; }
@@ -206,6 +197,7 @@ public sealed unsafe partial class NpcMotion
     private readonly ICollisionWorld _world;
     private readonly AvoidancePlanner _planner;
     private readonly Action<NpcHandle, Vector3, float> _writePose;
+    private readonly Action<NpcHandle, float>? _writeRotation;
     private readonly Action<NpcHandle, Vector3, float>? _syncHeldRoot;
     private bool _canSyncRoot;
 
@@ -213,6 +205,7 @@ public sealed unsafe partial class NpcMotion
         static (npc, position, yaw) => NpcFactory.TeleportTo(npc, ToGame(position), yaw),
         Plugin.PluginInterface is { } ipc ? new NpcMeshPaths(ipc, static () => Plugin.ClientState.TerritoryType) : null)
     {
+        _writeRotation = static (npc, yaw) => ((GameObject*)npc.Address)->SetRotation(yaw);
         _syncHeldRoot = static (npc, point, facing) =>
         {
             // 原版 HeldPlayers 在持有时把外部 setter 的参数保存为松手还原值。
@@ -538,6 +531,7 @@ public sealed unsafe partial class NpcMotion
         _horizontalVelocity = Vector3.Zero;
         CurrentGait     = Gait.站立;
         IsMoving        = false;
+        TurnDirection   = 0;
         _canSyncRoot = false;
         _externalControl.Reset();
         _leadRelease.Reset();
@@ -581,6 +575,7 @@ public sealed unsafe partial class NpcMotion
     internal bool Update(NpcHandle npc, MoveGoal goal, float desiredFacing, float delta,
         NpcAnimator animator, SlappyInput? input, float? mirrorJump = null)
     {
+        TurnDirection = 0;
         if (npc.Address == 0 || !(delta > 0) || !float.IsFinite(delta))
         {
             _furnitureBlockedSeconds = _secondarySeconds = 0;
@@ -599,6 +594,7 @@ public sealed unsafe partial class NpcMotion
         if (_world is NpcCollisionWorld scene)
             scene.PlayerFloorY = !goal.IsRoam && FollowEnabled && !Calling ? PlayerPosition.Y : float.NaN;
         _furnitureBlockedThisFrame = false;
+        var beforeYaw = go->Rotation;
         Advance(npc, current, goal, desiredFacing, delta, animator, input, mirrorJump);
         // 包括退让成功、暂停、接管和跳跃等提前返回的帧，只有连续受阻才能累计。
         if (!_furnitureBlockedThisFrame) _furnitureBlockedSeconds = 0;
@@ -617,6 +613,22 @@ public sealed unsafe partial class NpcMotion
 
         // 面板与本帧步态使用同一个落点。接管检测仍保留 MoveTo 记录的请求值。
         var actual = ToNumerics(go->Position);
+        // 用提交后读回的根朝向。被外部插件拦下的写入、行进转弯和瞬移都不算原地转身。
+        // 呼唤到位时会在同一帧收齐不足一厘米的站位误差。
+        var localActor = Actor.Selected && Actor.Ready && Actor.Anchored;
+        if (!ExternallyMoved && !IsMoving && !IsJumping && !animator.Frozen
+            && (localActor || animator.CanTurnInPlace)
+            && Vector3.DistanceSquared(current, actual) <= (FacingCaller ? .000101f : 1e-8f))
+        {
+            var step = NormalizeAngle(go->Rotation - beforeYaw);
+            // 角色面向 +Z 时，角度增加会转向 +X（角色左侧）。方向以角色自身为准。
+            if (MathF.Abs(step) > .0001f) TurnDirection = -Math.Sign(step);
+        }
+        if (localActor)
+            animator.HoldActorTimeline(Actor.Timeline, TurnDirection, delta);
+        else
+            animator.SetTurning(TurnDirection, delta);
+
         // 无动画锁的静止牵手可能超过控制宽限。若尝试的跟随步被暂存而未生效，
         // 同帧把还原位置改回原地，仍保留请求值供下一帧识别接管。
         if (_canSyncRoot && current == actual && _externalControl.WriteMissed(actual, go->Rotation))
@@ -707,7 +719,6 @@ public sealed unsafe partial class NpcMotion
             if (Vector3.DistanceSquared(current, point) > 1e-8f || MathF.Abs(go->Rotation - yaw) > .0001f)
                 MoveTo(npc, point, yaw);
             _restYaw = CurrentRotation = npc.DesiredRotation = yaw;
-            animator.HoldActorTimeline(Actor.Timeline);
             return;
         }
 
@@ -723,7 +734,7 @@ public sealed unsafe partial class NpcMotion
             _obstacleJump = null;
             ResetObstruction();
             _crossingGap = false;
-            _jumping = _jumpFallSignaled = TurningInPlace = npc.NeedsTeleport = false;
+            _jumping = _jumpFallSignaled = npc.NeedsTeleport = false;
             _watchdogTime = YawRate = 0;
             _watchdogRef = current;
             _planner.Reset();
@@ -759,7 +770,7 @@ public sealed unsafe partial class NpcMotion
             if (SocialPoint is { } partner && Socializing && !IsJumping && !animator.Frozen)
             {
                 Halt(false);
-                FacePoint(npc, current, partner, dt);
+                if (animator.CanTurnInPlace) FacePoint(npc, current, partner, dt);
                 return;
             }
             if (!FollowEnabled || Paused || goal.IsRoam || !JumpEnabled || !AvoidanceEnabled || _jumping)
@@ -767,7 +778,7 @@ public sealed unsafe partial class NpcMotion
             if (_obstacleJump is { } jump)
                 AdvanceObstacleJump(npc, current, jump, dt);
             else
-                UpdateCore(npc, go, current, goal, desiredFacing, dt, !animator.Frozen);
+                UpdateCore(npc, go, current, goal, desiredFacing, dt, animator);
         }
         catch (CollisionUnavailableException)
         {
@@ -788,7 +799,7 @@ public sealed unsafe partial class NpcMotion
         YawRate = 0;
         _horizontalVelocity = Vector3.Zero;
         _plannedSpeed = CurrentSpeed = 0;
-        IsMoving = TurningInPlace = false;
+        IsMoving = false;
         CurrentGait = Gait.站立;
         _gait.Reset();
         // 采样失败时不移动。保留无进度计时，超时后仍须独立验证玩家附近的地面与路径。
@@ -817,11 +828,18 @@ public sealed unsafe partial class NpcMotion
         _leadRelease.RecordPlacement(npc, ToNumerics(obj->Position), obj->Rotation);
     }
 
-    /// <summary>同上，只写朝向（<c>SetRotation</c>）。</summary>
-    private void TurnTo(GameObject* gameObject, float rotation)
+    private void CommitFacing(NpcHandle npc, Vector3 current)
     {
-        gameObject->SetRotation(rotation);
-        _externalControl.RecordInternalWrite(ToNumerics(gameObject->Position), rotation);
+        var gameObject = (GameObject*)npc.Address;
+        if (MathF.Abs(NormalizeAngle(CurrentRotation - gameObject->Rotation)) <= .0001f) return;
+        // 原地只写角度，不重写位置和绘制偏移。自定义姿态写入器也复用相同的方向与位置。
+        if (_writeRotation != null)
+        {
+            _writeRotation(npc, CurrentRotation);
+            _externalControl.RecordInternalWrite(current, CurrentRotation);
+            _leadRelease.RecordPlacement(npc, ToNumerics(gameObject->Position), gameObject->Rotation);
+        }
+        else MoveTo(npc, current, CurrentRotation);
     }
 
     private void ResetObstruction()
@@ -1044,8 +1062,9 @@ public sealed unsafe partial class NpcMotion
     }
 
     private void UpdateCore(NpcHandle npc, GameObject* gameObject, Vector3 current,
-        MoveGoal goal, float desiredFacing, float deltaTime, bool animationReady)
+        MoveGoal goal, float desiredFacing, float deltaTime, NpcAnimator animator)
     {
+        var animationReady = !animator.Frozen;
         if (FollowEnabled && AvoidanceEnabled && !_jumping && !goal.IsRoam
             && float.IsFinite(PlayerPosition.X) && float.IsFinite(PlayerPosition.Y) && float.IsFinite(PlayerPosition.Z))
             _guide.Sample(PlayerPosition, deltaTime);
@@ -1233,16 +1252,12 @@ public sealed unsafe partial class NpcMotion
                 }
             }
 
-            // 站着时看她想看的地方（一般是玩家；观望状态下会带一个摆动偏角）。
-            // ⚠️ 一帧只能转一次。旧版这里转一次、下面走起来又转一次，
-            // 角速度直接翻倍，而第一次转的结果被第二次调用整个覆盖掉 ——
-            // 于是"站着看玩家"这条根本不起作用。
-            RotateTowards(npc, desiredFacing, deltaTime, Gait.站立);
-
-            // 停下时兜底朝向，免得歪着停。
-            // ⚠️ 同样只在真的偏了才写：每帧 SetRotation 会重置动画状态（见 NpcFactory.TeleportTo 的注释）。
-            if (MathF.Abs(CurrentRotation - gameObject->Rotation) > 0.0001f)
-                TurnTo(gameObject, CurrentRotation);
+            // 表情、落地或坐姿占用身体时先保持朝向，等能迈步时再转。
+            if (animator.CanTurnInPlace)
+            {
+                RotateTowards(npc, desiredFacing, deltaTime, Gait.站立);
+                CommitFacing(npc, current);
+            }
             return;
         }
 
@@ -1914,12 +1929,6 @@ public sealed unsafe partial class NpcMotion
                         : Math.Clamp(raw, -MotionTuning.StandingTurnLimit, MotionTuning.StandingTurnLimit);
             var diff    = NormalizeAngle(NormalizeAngle(_restYaw + offset) - CurrentRotation);
 
-            // v0.18.1：站定时若还需明显转身，标记「正在原地转身」让动画层播转身动作，
-            // 而不是整个人干滑着转过去。旧逻辑只有"头/眼追不上 + 随机选中转身追"才触发，
-            // 正常跟随里几乎碰不到，于是转身动画形同虚设（用户反馈"转身的动作直接没了"）。
-            TurningInPlace = MathF.Abs(diff) > TurnAnimMinAngle;
-            TurnDirection  = diff > 0f ? 1 : -1;
-
             // 呼唤、双人交谈都需要转向对方。最后不足 0.3° 时对齐。
             var precise = FacingCaller || Socializing;
             if (MathF.Abs(diff) < (precise ? .005f : MotionTuning.StandingTurnDeadzone))
@@ -1933,7 +1942,11 @@ public sealed unsafe partial class NpcMotion
             var slow = Math.Clamp(diff * (1f - MathF.Exp(-MotionTuning.StandingTurnStiffness * deltaTime)),
                                   -MotionTuning.StandingTurnRate * deltaTime,
                                    MotionTuning.StandingTurnRate * deltaTime);
+            // 精确对齐的末段不能以极小角速度原地踏上好几步，还要给社交的开口留出时间。
+            if (precise && MathF.Abs(slow) < .35f * deltaTime)
+                slow = Math.Clamp(diff, -.35f * deltaTime, .35f * deltaTime);
             CurrentRotation     = NormalizeAngle(CurrentRotation + slow);
+            if (AllowFullTurn) _restYaw = CurrentRotation;
             YawRate             = deltaTime > 0f ? slow / deltaTime : 0f;
             npc.DesiredRotation = CurrentRotation;
             return;

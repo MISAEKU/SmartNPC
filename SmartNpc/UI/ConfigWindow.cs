@@ -927,6 +927,7 @@ public sealed unsafe partial class ConfigWindow : Window
         var turnSpeed = _config.TurnPlaybackSpeed;
         if (ImGui.SliderFloat("转身动作速度##turnspeed", ref turnSpeed, 0.25f, 3f, "%.2f×"))
             _config.TurnPlaybackSpeed = Edited(turnSpeed);
+        Hint(Tips.TurnSpeed);
     }
 
     private void DrawVoiceBalloon()

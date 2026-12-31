@@ -2055,13 +2055,7 @@ public sealed unsafe class NpcController : IDisposable
             if (_motion is not null)
                 _motion.AllowFullTurn = turnBody;
 
-            // ⚠️ v0.16.8：头/眼够得着时**身体保持不动**。
-            // 原来无条件把 facing 设成"朝向玩家"，站定时身体会小幅旋转最多 ±54°（StandingTurnLimit），
-            // 而这种小幅旋转**不播转身动作**（转身只在超转幅时才触发，用户明确要求的）
-            // → 两者矛盾，观感就是"小角度旋转时概率平移"（是否落在那个区间内决定好坏）。
-            //
-            // 现在：只有超转幅且随机选中了"转身追"才转身体；
-            // 其余时候身体维持原朝向，"看着你"完全交给头部 IK（TargetId）。
+            // 只转头眼时保持身体朝向。实际转身由移动层统一请求踱步。
             var facing = turnBody ? toPlayerYaw
                                   : (_motion?.CurrentRotation ?? toPlayerYaw);
 
@@ -2149,26 +2143,7 @@ public sealed unsafe class NpcController : IDisposable
             }
         }
 
-        // 她真的在动吗？动了就播对应姿态的动画，并把播放速度对上实际速度（否则是太空步）。
-        // ⚠️ 第三个参数是姿态：走和跑必须切**不同的时间轴**，
-        // 用走路动画跑 = 腿迈小步、身体平移，比没有动画更假。
-        // 放在 motion 之后、brain 之前：表情优先级更高，brain 里可能临时插一个动作。
-        // 转身动作：站定原地转时播一条转身动画（用户要"旋转得有动作"，不是干滑）。
-        // 必须在 SetWalking 之前：转身优先于待机；停下转身时由这里收尾回到待机，
-        // 随后 SetWalking 的守卫会发现"已在播待机"而不会重播。走起来时转身自动让位给走/跑。
-        if (_motion is not null && _animator is not null)
-        {
-            // ⚠️ v0.18.1：转身动画的触发条件扩展为「站定 + 移动层判定需要明显原地转身」。
-            // 旧实现只在「头/眼追不上 + 随机选中'转身追'」(_overflowMode==2) 时才播，
-            // 于是正常跟随里她停下转正时永远不播转身动作（用户反馈"转身的动作直接没了"）。
-            // 现在改用 NpcMotion 每帧算出的 TurningInPlace / TurnDirection：
-            // 站定且需转超过 TurnAnimMinAngle（≈29°）就播左右转身动作，
-            // 身体平滑转正的小角度仍不播（仍是平滑旋转，不硬切动作）。
-            var turning = !_motion.IsMoving && _motion.TurningInPlace;
-
-            _animator.SetTurning(turning ? _motion.TurnDirection : 0);
-        }
-
+        // 原地转身由 NpcMotion.Update 根据本帧实际转角提交，主副 NPC 共用。
         // 走路 / 奔跑 / 待机动画（跟随 / 移动的执行层算出来的姿态）。
         if (_motion is not null && _animator is not null)
         {

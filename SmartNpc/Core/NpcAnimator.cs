@@ -219,7 +219,7 @@ public sealed unsafe class NpcAnimator
         _cfgIdleLoop     = loopTimeline;
         if (AfkSitActive) return true; // 只保存新选择，醒来后再切换姿势。
 
-        if (_npc is { IsAlive: true } && !Frozen && !ObstaclePending && _jumpPhase == 0 && !IsWalking && _remaining <= 0f)
+        if (_npc is { IsAlive: true } && !Frozen && !ObstaclePending && _jumpPhase == 0 && !IsWalking && !IsTurning && _remaining <= 0f)
         {
             // 站着且没在做小动作时改选/召唤推送 = 立即进入（这轮算已放松，不再重复进）。
             _relaxed = true;
@@ -646,6 +646,7 @@ public sealed unsafe class NpcAnimator
     public void Bind(NpcHandle handle)
     {
         _npc = handle;
+        ClearTurn();
         ExternalTakeover = ExternalMotion = false;
         _lastWrittenBase = _locoAnnounced = 0;
         _lastWriteStuck = false;
@@ -669,10 +670,13 @@ public sealed unsafe class NpcAnimator
     }
 
     // 与普通动作共用唯一的基底写入者。选择变化才起播，同一动画缺槽时只补槽。
-    internal void HoldActorTimeline(ushort timeline)
+    internal void HoldActorTimeline(ushort timeline, int direction, float delta)
     {
         if (!ExternalTakeover || ExternalMotion || Frozen || _npc is not { IsAlive: true }) return;
         var character = (Character*)_npc.Address;
+        // 本地固定站位也能转身。临时踱步结束后，仍保持面板选中的动作。
+        RequestTurn(direction, delta);
+        if (ApplyTurn(character)) return;
         var desired = timeline != 0 ? timeline : IdleTimeline;
         if (character->Timeline.OverallSpeed != 1f) character->Timeline.OverallSpeed = 1f;
         EnterLocomotionMode(character, desired);
@@ -1159,6 +1163,11 @@ public sealed unsafe class NpcAnimator
         _lastWriteStuck = _lastWrittenBase != 0
                           && character->Timeline.BaseOverride == _lastWrittenBase;
 
+        // 移动、手动动作和落地可以打断短转身的收步。先撤下自己起播的转身，
+        // 然后由本帧的动作写入自己的速度和基底。
+        if (moving || !CanTurnInPlace) _turnTimeline = 0;
+        if (ApplyTurn(character)) return;
+
         // ① 移动优先 —— 移动时绝不播表情（这就是"不允许边走边做"的物理保证）
         if (!moving && (_resetSpeed || IsWalking))
         {
@@ -1186,7 +1195,6 @@ public sealed unsafe class NpcAnimator
 
             _locoTimeline = walk;
             _idleTimeline = 0;
-            _turnTimeline = 0;
             _idleAnnounced = 0;   // v0.18.56：离开待机 —— 回来时④要重新起播
             // v0.18.59/60：姿势随移动退出 —— 显式摘掉管线里的姿势循环段并恢复④接管。
             _idleAutoTimer = 0f;
@@ -1226,7 +1234,6 @@ public sealed unsafe class NpcAnimator
 
             _locoTimeline = 0;
             _idleTimeline = 0;
-            _turnTimeline = 0;
             _locoAnnounced = 0;   // 离开移动：下次起步重新起播踢
 
             IsWalking = false;
@@ -1248,21 +1255,6 @@ public sealed unsafe class NpcAnimator
         // ⚠️ 走到这里说明"没有动作在播"了 —— 清掉起播标记，
         // 下一个新动作才能重新触发 PlayTimeline。
         _announcedTimeline = 0;
-
-        // ③ 转身
-        if (_turnRequested && _turnTimeline != 0)
-        {
-            EnterLocomotionMode(character, _turnTimeline);
-            _lastWrittenBase = _turnTimeline;
-
-            _locoTimeline = 0;
-            _idleTimeline = 0;
-            _locoAnnounced = 0;
-
-            IsWalking = false;
-            IsRunning = false;
-            return;
-        }
 
         // 刚落地就要重试时让 33 播完这一帧，避免先写回默认待机基底。
         if (ObstaclePending && _jumpPhase == 3) return;
@@ -1381,9 +1373,7 @@ public sealed unsafe class NpcAnimator
         _saved         = false;      // 原生模式八成已被游戏重置，别再"还原"
         _locoTimeline  = 0;
         _idleTimeline  = 0;
-        _turnTimeline  = 0;
-        _turnRequested = false;
-        _turnDir       = 0;
+        ClearTurn();
         _wasMoving     = false;
         _verifyIn      = 0f;
         // v0.18.59/60：姿势状态一并清（换区/冻结前后都会走这里，停下后重新走放松计时）。
@@ -1530,7 +1520,7 @@ public sealed unsafe class NpcAnimator
     private void UpdateIdleAutoRandom(float deltaTime)
     {
         // 挂机模式：坐姿不许被姿势系统换掉，整个自动切换冻结（计时不清零，退出挂机后照常续）。
-        if (SuppressPoseAutoSwitch || InConversation || ObstaclePending)
+        if (SuppressPoseAutoSwitch || InConversation || ObstaclePending || IsTurning)
             return;
 
         if (IsWalking)
@@ -1870,7 +1860,7 @@ public sealed unsafe class NpcAnimator
     /// <summary>待机循环动作（<c>normal/idle</c>）；0 = 没找到，停下时就不额外播。</summary>
     public ushort IdleTimeline { get; private set; }
 
-    /// <summary>原地左转 / 右转的动作；0 = 表里没找到，转身就退回平滑旋转。</summary>
+    /// <summary>原地左转 / 右转的动作。未查到时使用已知的 7 / 8 号转身循环。</summary>
     public ushort TurnLeftTimeline  { get; private set; }
     public ushort TurnRightTimeline { get; private set; }
 
@@ -1913,7 +1903,8 @@ public sealed unsafe class NpcAnimator
     // 只撤掉 SNPC 记录的身体动作。保留用户的姿势选择、语音和口型，落地后重新计时。
     private ushort BeginTakeoff()
     {
-        var interrupted = _idleTimeline;
+        var interrupted = _turnAnnounced != 0 ? _turnAnnounced : _idleTimeline;
+        ClearTurn();
         if (_idleAction && _remaining > 0f)
         {
             interrupted = _currentTimeline;
@@ -2038,20 +2029,17 @@ public sealed unsafe class NpcAnimator
     /// <summary>当前正在播的 locomotion 时间轴（0 = 没在播）。</summary>
     private ushort _locoTimeline;
 
-    /// <summary>当前正在播的转身动作（0 = 没在播）。</summary>
-    private ushort _turnTimeline;
+    // 请求与已起播分开。换方向时只撤下本插件实际启动过的那条。
+    private ushort _turnTimeline, _turnAnnounced;
+    private float _turnMinimum, _turnRetry;
+    public bool IsTurning => _turnTimeline != 0;
+    internal bool CanTurnInPlace => !Frozen && !ExternalTakeover && !IsBusy && !AfkSitActive && _jumpPhase == 0;
 
-    /// <summary>
-    /// 是否正处于"转身"中。
-    /// ⚠️ 必须让 SetWalking 看得见：否则停下分支每帧清 BaseOverride / 播待机，
-    /// 会把刚播出去的转身动作**立刻抹掉** —— 这是"转身动作一直不出现"的第二个原因。
-    /// </summary>
-    private bool _turnRequested;
-
-    /// <summary>上一次的转身方向（&lt;0 左 / &gt;0 右 / 0 不转），用来判重。</summary>
-    private int _turnDir;
-
-    public bool IsTurning => _turnRequested;
+    private void ClearTurn()
+    {
+        _turnTimeline = _turnAnnounced = 0;
+        _turnMinimum = _turnRetry = 0;
+    }
 
     /// <summary>
     /// ⚠️ 动作（表情）刚结束时必须调用：
@@ -2064,8 +2052,6 @@ public sealed unsafe class NpcAnimator
         _locoTimeline  = 0;
         _idleTimeline  = 0;
         _turnTimeline  = 0;
-        _turnRequested = false;
-        _turnDir       = 0;
         _locoAnnounced = 0;   // v0.18.20：动作结束后起步要重新起播踢
 
         // ⚠️ 动作期间她是"停着的"，但 _wasMoving 可能是动作开始前的 true。
@@ -2248,51 +2234,77 @@ public sealed unsafe class NpcAnimator
             ? false
             : ((GameObject*)_npc.Address)->IsTimelinePlaying(0);
 
-    /// <summary>
-    /// 原地转身时用<b>转身动作</b>，而不是"整个人平滑地转过去"。
-    ///
-    /// <paramref name="dir"/>：&lt; 0 左转，&gt; 0 右转，0 = 不转了。
-    /// 表里找不到转身动作就什么都不做（退回平滑旋转，和旧行为一致）。
-    /// </summary>
-    public void SetTurning(int dir)
+    /// <summary>移动层每帧发送本次实际转向。移动、表情与跳跃优先。</summary>
+    internal void SetTurning(int dir, float delta)
     {
-        if (_npc is not { IsAlive: true } || Frozen)   // 换区冻结期不写任何原生动画字段
-            return;
-
-        if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
-
-        if (_jumpPhase != 0) dir = 0;
-        var wanted = dir < 0 ? TurnLeftTimeline
-                   : dir > 0 ? TurnRightTimeline
-                             : (ushort)0;
-
-        // ⚠️ 表里大概率找不到转身动作 → wanted 恒为 0；
-        // 这不是"状态没变"，不能拿它当判重条件直接 return
-        //（v0.16.4 的教训：那样下面的兜底永远执行不到）。
-        // 兜底：退到"边转边迈步"，左右分别用固定的 7 / 8 号时间轴。
-        if (dir != 0 && wanted == 0)
-            wanted = dir < 0 ? KnownTurnLeftTimeline : KnownTurnRightTimeline;
-
-        if (dir == _turnDir)
-            return;
-
-        _turnDir = dir;
-
-        if (_turnTimeline != 0)
-        {
-            ((Character*)_npc.Address)->StopTimeline(_turnTimeline);
-            _turnTimeline = 0;
-        }
-
-        _turnTimeline  = wanted;
-        _turnRequested = dir != 0;
+        if (ExternalTakeover || Frozen || _npc is not { IsAlive: true }) return;
+        if (!CanTurnInPlace) _turnTimeline = 0;
+        else RequestTurn(dir, delta);
     }
 
-    /// <summary>
-    /// 转身要用的时间轴（供 <see cref="ApplyAuthority"/> 取用）。
-    /// 表里没找到时退到内置的 7 / 8 —— 由 <see cref="SetTurning"/> 已经算好。
-    /// </summary>
-    private ushort TurnTimelineForCurrentDirection => _turnTimeline;
+    private void RequestTurn(int dir, float delta)
+    {
+        if (dir == 0 && _turnTimeline == 0) return;
+        _turnMinimum -= delta;
+        _turnRetry -= delta;
+        if (dir == 0)
+        {
+            if (_turnMinimum <= 0) _turnTimeline = 0;
+            return;
+        }
+
+        var wanted = dir < 0 ? TurnLeftTimeline : TurnRightTimeline;
+        if (wanted == 0) wanted = dir < 0 ? KnownTurnLeftTimeline : KnownTurnRightTimeline;
+        if (_turnTimeline == wanted) return;
+        _turnTimeline = wanted;
+        // 很小的转角可能只有一帧。起步后至少留出一次可见的迈步，连续旋转不逐帧续时。
+        _turnMinimum = .20f;
+    }
+
+    // 只在首次、换向或原生槽确实丢失时起播。每帧重播会让脚停在第一帧。
+    private (ushort Stop, ushort Start) PrepareTurn(Character* character)
+    {
+        ushort stop = 0, start = 0;
+        if (_turnAnnounced != _turnTimeline)
+        {
+            stop = _turnAnnounced;
+            start = _turnTimeline;
+        }
+        else if (_turnTimeline != 0 && _turnRetry <= 0
+            && !character->Timeline.TimelineSequencer.TimelineIds.Contains(_turnTimeline))
+        {
+            start = _turnTimeline;
+        }
+        if (start != 0) _turnRetry = .5f;
+        _turnAnnounced = _turnTimeline;
+        return (stop, start);
+    }
+
+    private bool ApplyTurn(Character* character)
+    {
+        if (_turnTimeline == 0 && _turnAnnounced == 0) return false;
+        var (stop, start) = PrepareTurn(character);
+        if (stop != 0) character->StopTimeline(stop);
+        if (_turnTimeline == 0)
+        {
+            character->Timeline.OverallSpeed = 1f;
+            return false;
+        }
+        if (start != 0)
+        {
+            if (_poseEmoteActive || _poseFallbackBase != 0) ExitPoseEmote("原地转身");
+            _idleAutoTimer = 0f;
+            _relaxed = false;
+            _idleAnnounced = _idleTimeline = _locoAnnounced = _locoTimeline = _announcedTimeline = 0;
+        }
+        IsWalking = IsRunning = _resetSpeed = false;
+        EnterLocomotionMode(character, _turnTimeline);
+        _lastWrittenBase = _turnTimeline;
+        character->Timeline.OverallSpeed = float.IsFinite(TurnPlaybackSpeed)
+            ? Math.Clamp(TurnPlaybackSpeed, .25f, 3f) : 1f;
+        if (start != 0) character->Timeline.TimelineSequencer.PlayTimeline(start);
+        return true;
+    }
 
     /// <summary>按实际移动速度换算动画播放速度。</summary>
     private void ApplyPlaybackSpeed(float speed, Gait gait)
@@ -2347,11 +2359,6 @@ public sealed unsafe class NpcAnimator
     private const ushort KnownWalkTimeline = 13;
     private const ushort KnownRunTimeline  = 22;
 
-    /// <summary>
-    /// 原地转身动作的时间轴 id（用户实测指定：8）。
-    /// 表里按 Contains("left"/"right") 猜出来的那两个既可能找不到、也可能猜错，
-    /// 所以统一用这个兜底。
-    /// </summary>
     /// <summary>原地<b>左</b>转的时间轴 id（用户实测指定：7）。</summary>
     private const ushort KnownTurnLeftTimeline  = 7;
 
@@ -2460,13 +2467,9 @@ public sealed unsafe class NpcAnimator
             {
                 if (turnCand.Count < 24) turnCand.Add($"{row.RowId}={key}");
 
-                // 只认 normal/* 里的左右转，别把坐骑/技能的 turn 当成原地转身。
-                if (!norm.StartsWith("normal/")) continue;
-
-                if (TurnLeftTimeline == 0 && norm.Contains("left"))
-                    TurnLeftTimeline = (ushort)row.RowId;
-                else if (TurnRightTimeline == 0 && norm.Contains("right"))
-                    TurnRightTimeline = (ushort)row.RowId;
+                // 只取地面原地转身。游泳、战斗和坐骑也有各自的 turn_loop。
+                if (norm == "normal/turn_loop_l") TurnLeftTimeline = (ushort)row.RowId;
+                else if (norm == "normal/turn_loop_r") TurnRightTimeline = (ushort)row.RowId;
 
                 continue;
             }

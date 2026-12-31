@@ -68,7 +68,7 @@ public sealed unsafe partial class NpcMotion
                 Halt(false);
                 return;
             }
-            FacePoint(npc, current, PlayerPosition, dt);
+            if (animator.CanTurnInPlace) FacePoint(npc, current, PlayerPosition, dt);
             return;
         }
 
@@ -110,7 +110,7 @@ public sealed unsafe partial class NpcMotion
         {
             // 使用与游荡相同的局部步行和避障规则，不启动跟随的距离、卡住或越障回出生点逻辑。
             var goal = new MoveGoal(point, Gait.行走, point.Y, .7f, 0f) { IsRoam = true };
-            UpdateCore(npc, go, current, goal, CurrentRotation, dt, true);
+            UpdateCore(npc, go, current, goal, CurrentRotation, dt, animator);
             return;
         }
         else if (MathF.Abs(point.Y - current.Y) > .5f)
@@ -129,7 +129,7 @@ public sealed unsafe partial class NpcMotion
             // 收齐最后一厘米的水平误差，脚下高度仍由步行贴地逻辑决定。
             var end = point with { Y = current.Y };
             if (end != current) MoveTo(npc, end, CurrentRotation);
-            FacePoint(npc, end, PlayerPosition, dt);
+            if (animator.CanTurnInPlace) FacePoint(npc, end, PlayerPosition, dt);
         }
     }
 
@@ -150,10 +150,8 @@ public sealed unsafe partial class NpcMotion
     private void FacePoint(NpcHandle npc, Vector3 current, Vector3 target, float dt)
     {
         var back = target - current;
-        var previous = CurrentRotation;
         RotateTowards(npc, MathF.Atan2(back.X, back.Z), dt, Gait.站立);
         _restYaw = CurrentRotation;
-        if (MathF.Abs(previous - CurrentRotation) > .0001f)
-            MoveTo(npc, current, CurrentRotation);
+        CommitFacing(npc, current);
     }
 }

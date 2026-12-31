@@ -167,13 +167,6 @@ internal static class MotionTuning
     /// <summary>转身最长持续多少秒（兜底）：超时强制结束，防止任何情况下动画死循环。</summary>
     public const float TurnMaxSeconds = 4.0f;
 
-    /// <summary>原地转身角速度超过这个值（弧度/秒）就播转身动作。</summary>
-    // ⚠️ v0.16.3：原来是 0.55，太高了。
-    // 站定转身的角速度被 StandingTurnRate 钳在 1.25 rad/s 以内，稍微平缓一点转身
-    // 就达不到 0.55 → SetTurning 压根没被调用 → 转身动作从来不播（脚不动）。
-    // 降到 0.15：只要她在转就触发。
-    public const float TurnAnimMinRate = 0.15f;
-
     /// <summary>
     /// 玩家静止时的兜底步速（米/秒），取 FFXIV 玩家步行速度。
     /// 没有它，玩家站着不动时她就只能原地站着。

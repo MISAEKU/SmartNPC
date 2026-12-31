@@ -667,6 +667,7 @@ public sealed unsafe class SubNpcPanel
         var turnSpeed = s.TurnPlaybackSpeed ?? M.TurnPlaybackSpeed;
         if (ImGui.SliderFloat($"转身动作速度##wtps{_slot}", ref turnSpeed, 0.25f, 3f, "%.2f×"))
         { s.TurnPlaybackSpeed = turnSpeed; Touch(); }
+        Hint(Tips.TurnSpeed);
     }
 
     // ── 语音与气泡（组按钮 = 回到跟随主 NPC；编辑单项自动脱离跟随）──
