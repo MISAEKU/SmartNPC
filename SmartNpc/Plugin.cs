@@ -201,6 +201,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         MenuItem panel = new() { Name = "打开面板", OnClicked = _ => ctl.OpenPanel() };
         if (ctl.InteractionAt(address).Brain is not { } brain) return [panel];
+        var pronoun = brain.CurrentPersona.Pronoun();
         MenuItem Item(string name, NpcLines.Ask? topic = null) => new()
         {
             Name = name,
@@ -214,9 +215,9 @@ public sealed class Plugin : IDalamudPlugin
         return
         [
             Item("打个招呼"), Item("询问天气", NpcLines.Ask.问天气), Item("询问时间", NpcLines.Ask.问时间),
-            Item("询问心情", NpcLines.Ask.问心情), Item("夸夸她", NpcLines.Ask.被夸奖),
-            Item("谢谢她", NpcLines.Ask.被道谢), Item("摸摸头", NpcLines.Ask.被摸头),
-            Item("让她歇一会儿", NpcLines.Ask.歇息), Item("道别", NpcLines.Ask.告别),
+            Item("询问心情", NpcLines.Ask.问心情), Item($"夸夸{pronoun}", NpcLines.Ask.被夸奖),
+            Item($"谢谢{pronoun}", NpcLines.Ask.被道谢), Item("摸摸头", NpcLines.Ask.被摸头),
+            Item($"让{pronoun}歇一会儿", NpcLines.Ask.歇息), Item("道别", NpcLines.Ask.告别),
             new MenuItem
             {
                 Name = "呼唤",

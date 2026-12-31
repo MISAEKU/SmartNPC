@@ -340,11 +340,18 @@ public static class NpcGesture
     /// （副 NPC 槽位设置；null = 全局 <see cref="ChancePercent"/>。最小间隔仍是全局节奏）。</para>
     /// </summary>
     public static string? Decide(NpcBrain.Persona persona, string line, float? chanceOverride = null)
+        => Decide(persona, line, chanceOverride, null);
+
+    internal static string? Decide(NpcBrain.Persona persona, string line, float? chanceOverride, string? poolTemplate)
     {
         if (string.IsNullOrWhiteSpace(line))
             return null;
 
-        var action = Match(line);
+        // 男性语料按原模板指定动作，未标动作的句子（含职业台词）保持静默。
+        // 自定义发言、双人故事和原女性语料继续按实际显示的文字匹配。
+        var action = poolTemplate != null && persona.IsMale()
+            ? MatchCandidates(NpcLines.GesturesFor(persona, poolTemplate))
+            : Match(line);
         if (action is null)
             return null;
 
@@ -398,17 +405,21 @@ public static class NpcGesture
             if (!hit)
                 continue;
 
-            foreach (var candidate in actions)
-            {
-                var resolved = Resolve(candidate);
-                if (resolved is not null)
-                    return resolved;
-            }
+            if (MatchCandidates(actions) is { } resolved)
+                return resolved;
 
             // 关键词命中了，但候选动作在表里一个都不存在 → 跳过这条规则继续找，
             // 绝不退化成"随便挑一个"。
         }
 
+        return null;
+    }
+
+    private static string? MatchCandidates(string[] actions)
+    {
+        foreach (var candidate in actions)
+            if (Resolve(candidate) is { } resolved)
+                return resolved;
         return null;
     }
 

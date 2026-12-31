@@ -416,6 +416,7 @@ public sealed unsafe partial class NpcMotion
     internal string MovementStatus => ExternallyMoved ? $"外部接管 · {ExternalControlReason}"
         : Actor.Selected ? "本地演员控制"
         : _call is { } order ? order.Hold > 0 ? "呼唤已到达" : $"呼唤中 · {_navigation}"
+        : Socializing ? "伙伴交谈中"
         : !FollowEnabled ? "跟随已关闭"
         : Paused ? _pauseReason ?? "动作暂停" : _waitingForSpawn != null ? _navigation
         : CollisionFailed ? "地面或碰撞采样失败，重试中"
@@ -531,6 +532,7 @@ public sealed unsafe partial class NpcMotion
     /// <summary>重置内部状态。换区 / 重新召唤时调用，否则会带着上一段的速度继续冲。</summary>
     public void Reset()
     {
+        LookAtCompanion(null);
         _call = null;
         _plannedSpeed = CurrentSpeed = 0f;
         _horizontalVelocity = Vector3.Zero;
@@ -752,6 +754,12 @@ public sealed unsafe partial class NpcMotion
             if (_call is { } order && !IsJumping)
             {
                 AdvanceCall(order, npc, go, current, animator, dt);
+                return;
+            }
+            if (SocialPoint is { } partner && Socializing && !IsJumping && !animator.Frozen)
+            {
+                Halt(false);
+                FacePoint(npc, current, partner, dt);
                 return;
             }
             if (!FollowEnabled || Paused || goal.IsRoam || !JumpEnabled || !AvoidanceEnabled || _jumping)
@@ -1901,7 +1909,7 @@ public sealed unsafe partial class NpcMotion
 
             // v0.16.2：开了 AllowFullTurn 就**不再限幅** ——
             // 头/眼追不上时让她真的把身体转过去（并带转身动作），而不是硬掰成平移旋转。
-            var offset  = AllowFullTurn || Calling
+            var offset  = AllowFullTurn || Calling || Socializing
                         ? raw
                         : Math.Clamp(raw, -MotionTuning.StandingTurnLimit, MotionTuning.StandingTurnLimit);
             var diff    = NormalizeAngle(NormalizeAngle(_restYaw + offset) - CurrentRotation);
@@ -1912,8 +1920,11 @@ public sealed unsafe partial class NpcMotion
             TurningInPlace = MathF.Abs(diff) > TurnAnimMinAngle;
             TurnDirection  = diff > 0f ? 1 : -1;
 
-            if (MathF.Abs(diff) < MotionTuning.StandingTurnDeadzone)
+            // 呼唤、双人交谈都需要转向对方。最后不足 0.3° 时对齐。
+            var precise = FacingCaller || Socializing;
+            if (MathF.Abs(diff) < (precise ? .005f : MotionTuning.StandingTurnDeadzone))
             {
+                if (precise) CurrentRotation = wanted;
                 YawRate             = 0f; // 已进入死区：不再转身，转身动画应收起
                 npc.DesiredRotation = CurrentRotation;
                 return;

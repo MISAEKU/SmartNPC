@@ -10,6 +10,21 @@ public sealed class Configuration : IPluginConfiguration
 {
     /// <summary>配置结构版本。以后加字段时递增，用于迁移。</summary>
     public int Version { get; set; } = 7;
+    // 独立开关，旧配置升级后仍按原单人行为运行。
+    public bool SocialEnabled { get; set; }
+    public bool JoinSocial { get; set; } = true;
+    public bool SocialRain { get; set; } = true;
+    public bool SocialAfterRain { get; set; } = true;
+    public bool SocialSnow { get; set; } = true;
+    public bool SocialSunny { get; set; } = true;
+    public bool SocialDusk { get; set; } = true;
+    public bool SocialDawn { get; set; } = true;
+    public bool SocialNight { get; set; } = true;
+    public bool SocialRest { get; set; } = true;
+    public bool SocialPraise { get; set; } = true;
+    public bool SocialGestures { get; set; } = true;
+    public int SocialMinSeconds { get; set; } = 120;
+    public int SocialMaxSeconds { get; set; } = 240;
     public bool FollowEnabled { get; set; } = true;
     public bool MirrorPlayerJump { get; set; } = true;
     public bool AvoidRepeatedLines { get; set; } = true;
@@ -303,7 +318,7 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>她的名字。</summary>
     public string NpcName { get; set; } = "缇娅";
 
-    /// <summary>人格（对应 <c>NpcBrain.Persona</c> 的枚举值：0 安静 / 1 元气 / 2 傲娇 / 3 弱气）。</summary>
+    /// <summary>人格（对应 <c>NpcBrain.Persona</c> 的枚举值：女性 0～3，男性 4～7）。</summary>
     public int Persona { get; set; } = 1;
 
     // ── 台词库（v0.18.50）──
@@ -614,6 +629,8 @@ public sealed class Configuration : IPluginConfiguration
         var migrateYield = Version < 7;
         if (migrateYield) AvoidPlayer = false;
         Version = Math.Max(Version, 7);
+        SocialMinSeconds = Math.Clamp(SocialMinSeconds, 30, 1800);
+        SocialMaxSeconds = Math.Clamp(SocialMaxSeconds, SocialMinSeconds, 1800);
         SubNpcs ??= new();
         SpeedScale = Clamp(SpeedScale, 0.25f, 3f);
         WalkSpeedScale = Clamp(WalkSpeedScale, 0.25f, 3f);
@@ -632,7 +649,7 @@ public sealed class Configuration : IPluginConfiguration
         ChatTriggerIdle    = Clamp(ChatTriggerIdle, 0, 600);
         MinIdleSeconds     = Clamp(MinIdleSeconds, 5, 600);
         MaxIdleSeconds     = Clamp(MaxIdleSeconds, MinIdleSeconds, 1800);
-        Persona            = Clamp(Persona, 0, 3);
+        Persona            = Clamp(Persona, 0, Core.NpcPersonas.Last);
         SeparationRadius   = Clamp(SeparationRadius, 0.3f, 6f);
         SeparationStrength = Clamp(SeparationStrength, 0f, 5f);
         StuckTime          = Clamp(StuckTime, 0.05f, 3f);
@@ -729,7 +746,7 @@ public sealed class Configuration : IPluginConfiguration
                 s.AfkTimeoutSeconds = Clamp(seconds, 1f, 3600f);
             s.Name        = (s.Name ?? string.Empty).Trim();
             s.PlayerTitle = (s.PlayerTitle ?? string.Empty).Trim();
-            s.Persona     = Clamp(s.Persona, 0, 3);
+            s.Persona     = Clamp(s.Persona, 0, Core.NpcPersonas.Last);
             s.IdleEmoteRowId = (int)Clamp(s.IdleEmoteRowId, 0, ushort.MaxValue);
             s.IdleEmoteName  = (s.IdleEmoteName ?? string.Empty).Trim();
             s.GlamourerDesignName = (s.GlamourerDesignName ?? string.Empty).Trim();
@@ -815,6 +832,7 @@ public sealed class Configuration : IPluginConfiguration
 [Serializable]
 public sealed class SubNpcSetting
 {
+    public bool JoinSocial { get; set; } = true;
     public bool? FollowEnabled { get; set; }
     public float? RunDistance { get; set; }
     public bool? MirrorPlayerJump { get; set; }

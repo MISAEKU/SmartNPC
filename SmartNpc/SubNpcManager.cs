@@ -73,7 +73,7 @@ public sealed unsafe class SubNpcManager
 
     private bool IsTargetableByPlayer(bool configured) => configured && !CombatTargetingBlocked;
 
-    internal void CollectPositions(NpcSeparation group, nint player, uint zone)
+    internal void CollectPositions(NpcSeparation group, nint player, uint zone, NpcSocial social)
     {
         var com = ClientObjectManager.Instance();
         if (com == null) return;
@@ -85,7 +85,17 @@ public sealed unsafe class SubNpcManager
             // 换区和送走时可能留有旧地址。与 TickSlot 一样，只读创建表中仍匹配的对象。
             var obj = com->GetObjectByIndex(npc.ObjectIndex);
             if (obj != null && (nint)obj == npc.Address)
-                group.Add(i + 1, rt.Motion, NpcMotion.ToNumerics(obj->Position));
+            {
+                var position = NpcMotion.ToNumerics(obj->Position);
+                group.Add(i + 1, rt.Motion, position);
+                if (_config != null && i < _config.SubNpcs.Count && rt.Animator != null && rt.Brain != null)
+                {
+                    var settings = _config.SubNpcs[i];
+                    social.Observe(i + 1, npc, rt.Motion, rt.Animator, rt.Brain, position,
+                        !settings.JoinSocial || rt.SettleTimer > 0 || rt.Afk.Active || rt.InvalidFrames > 0,
+                        settings.WeatherLines, settings.DayPhaseLines, settings.IdleActions ?? _config.IdleActions, obj->Height);
+                }
+            }
         }
     }
 
@@ -269,7 +279,6 @@ public sealed unsafe class SubNpcManager
 
         if (rt.Npc is { } handle && handle.IsAlive)
         {
-            NpcBalloon.Forget(handle.Address);
             NpcFactory.Despawn(handle);
             _log.Information("[SmartNpc] 副 NPC {0} 已送走。", slot + 1);
         }
@@ -488,7 +497,7 @@ public sealed unsafe class SubNpcManager
             rt.Brain.LineCooldownSeconds = settings.Dialogue.Minimum;
             rt.Brain.LineCooldownMaxSeconds = settings.Dialogue.Maximum;
             rt.Brain.NearChatDistance    = Math.Clamp(s.CloseTouchDistance, 0.05f, 8f);
-            rt.Brain.Name = NpcNaming.EffectiveName(s.Name, "她");
+            rt.Brain.Name = NpcNaming.EffectiveName(s.Name, ((NpcBrain.Persona)s.Persona).Pronoun());
             rt.Brain.PlayerTitle = string.IsNullOrWhiteSpace(s.PlayerTitle)
                 ? NpcLines.DefaultTitle
                 : s.PlayerTitle.Trim();
@@ -859,9 +868,9 @@ public sealed unsafe class SubNpcManager
          || (_condition?[ConditionFlag.Fishing] ?? false);
 
         rt.Behaviour.Update(playerDist, delta, rt.Motion.CurrentSpeed, _playerGait.Velocity,
-            rt.Motion.CanRoam && !rt.Motion.Calling && !rt.Animator.Frozen);
+            rt.Motion.CanRoam && !rt.Motion.Calling && !rt.Motion.Socializing && !rt.Animator.Frozen);
 
-        var goal = rt.Motion.Calling ? new MoveGoal(here, Gait.站立, here.Y)
+        var goal = rt.Motion.Calling || rt.Motion.Socializing ? new MoveGoal(here, Gait.站立, here.Y)
             : rt.Behaviour.Goal(here, playerPos, playerRotation, playerDist,
                 rt.Animator.Frozen ? null : rt.Motion);
         if (goal.Gait != Gait.站立 && _playerGait.IsRunning)
@@ -942,7 +951,7 @@ public sealed unsafe class SubNpcManager
             ? (!rt.Motion.IsMoving && !playerMoving)
             : !playerMoving;
 
-        if (gestureGate && !rt.Motion.Calling && !rt.Motion.IsJumping && !rt.Motion.ObstaclePending && (setting.IdleActions ?? _config.IdleActions) && !rt.Motion.ExternallyMoved && !rt.Animator.IsTurning && rt.Behaviour.WantsIdleGesture(delta))
+        if (gestureGate && !rt.Motion.Calling && !rt.Motion.Socializing && !rt.Motion.IsJumping && !rt.Motion.ObstaclePending && (setting.IdleActions ?? _config.IdleActions) && !rt.Motion.ExternallyMoved && !rt.Animator.IsTurning && rt.Behaviour.WantsIdleGesture(delta))
         {
             rt.Animator.PlayIdleGesture((int)rt.Brain.CurrentPersona);
             if (blockWhileMoving)
@@ -999,10 +1008,21 @@ public sealed unsafe class SubNpcManager
             return;
         }
 
-        // ①「始终不注视玩家」：最高优先级，直接完全关闭注视。
-        if (s.NeverGazeAtPlayer ?? _config.NeverGazeAtPlayer)
+        // 呼唤到达时由 NPC 选中玩家，停留结束后恢复原有的自动注视规则。
+        // 传送当帧的 playerDist 仍是移动前的距离，因此先处理到达状态。
+        if (rt.Motion is { Socializing: true } talking)
         {
-            ClearHeadTarget(character);
+            if (talking.SocialTarget != 0) SetHeadTarget(character, talking.SocialTarget);
+            else ClearHeadTarget(character);
+            return;
+        }
+        var facingCaller = rt.Motion?.FacingCaller == true;
+        if (facingCaller || (s.NeverGazeAtPlayer ?? _config.NeverGazeAtPlayer))
+        {
+            if (facingCaller && playerEntityId is not (0 or 0xE0000000))
+                SetHeadTarget(character, playerEntityId);
+            else
+                ClearHeadTarget(character);
             rt.OverflowMode   = 0;
             rt.OverflowTimer  = 0f;
             rt.TurningActive  = false;

@@ -39,7 +39,7 @@ internal static unsafe class NpcBalloon
 
     // v0.18.69.22：多宿主 —— 主 NPC 与最多 3 个副 NPC 都可能同时说话，
     // 单一 _owner 会互相顶掉气泡（后说的把先说的关了）。改按地址记一张到期表。
-    private static readonly Dictionary<nint, DateTime> _owners = new();
+    private static readonly Dictionary<nint, (DateTime Until, object? Session)> _owners = new();
     private static DateTime _lastProbe = DateTime.MinValue;
 
     /// <summary>最近一次操作的结果（面板显示用）。</summary>
@@ -71,7 +71,21 @@ internal static unsafe class NpcBalloon
     /// <param name="c">她的 Character*。</param>
     /// <param name="text">台词（游戏自己排版/换行）。</param>
     /// <param name="seconds">停留时长（秒）—— 由我们托管，不依赖那个语义未定的参数。</param>
-    public static bool Show(Character* c, string text, float seconds)
+    public static bool Show(Character* c, string text, float seconds) => ShowFor(c, text, seconds, null);
+
+    internal static bool Active(nint address) => _owners.ContainsKey(address);
+
+    // 只处理本段对话自己的气泡。对象失效或已交给外部控制时只清记录。
+    internal static void CloseFor(nint address, object session, bool validated)
+    {
+        if (!_owners.TryGetValue(address, out var owner) || owner.Session != session) return;
+        _owners.Remove(address);
+        if (!validated) return;
+        try { ((Character*)address)->YellBalloon.CloseBalloon(); }
+        catch (Exception ex) { LastError = ex.Message; }
+    }
+
+    internal static bool ShowFor(Character* c, string text, float seconds, object? session)
     {
         if (c == null || string.IsNullOrWhiteSpace(text))
             return false;
@@ -89,7 +103,7 @@ internal static unsafe class NpcBalloon
             //   三个 bool 仍按最保守的 false 传（实测 Flags 只置了 Valid=0x01，它们不是 flag 位）。
             c->YellBalloon.OpenBalloon(text, seconds, false, 0f, false, false, false, 0);
 
-            _owners[(nint)c] = DateTime.UtcNow.AddSeconds(Math.Max(0.5f, seconds));
+            _owners[(nint)c] = (DateTime.UtcNow.AddSeconds(Math.Max(0.5f, seconds)), session);
 
             LastError   = string.Empty;
             LastSummary = $"已弹出 \"{Trim(text)}\"｜State={c->YellBalloon.State} " +
@@ -119,8 +133,9 @@ internal static unsafe class NpcBalloon
             return;
 
         var key = (nint)c;
-        if (!_owners.TryGetValue(key, out var closesAt))
+        if (!_owners.TryGetValue(key, out var owner))
             return;
+        var closesAt = owner.Until;
 
         var now = DateTime.UtcNow;
 

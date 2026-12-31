@@ -143,6 +143,7 @@ public sealed unsafe class NpcAnimator
     /// 挂机模式（v0.18.69.21）：true 时冻结姿势自动切换/自动随机 ——
     /// 挂机坐姿（坐下）不许被姿势系统换掉。由 NpcController 在进入/退出挂机时设置。
     /// </summary>
+    internal bool InConversation { get; set; }
     public bool SuppressPoseAutoSwitch { get; set; }
 
     /// <summary>当前是否处于挂机坐姿（供控制器做"坐姿被顶掉就重新坐下"的自愈判断）。</summary>
@@ -583,6 +584,7 @@ public sealed unsafe class NpcAnimator
     /// </summary>
     public DiagFile? Diag { get; set; }
 
+    internal long ActionRevision { get; private set; }
     public string? CurrentAction { get; private set; }
 
     public bool IsBusy => _remaining > 0f;
@@ -1099,6 +1101,7 @@ public sealed unsafe class NpcAnimator
         _locoTimeline = 0;
         _idleTimeline = 0;
 
+        ++ActionRevision;
         CurrentAction        = label;
         _remaining           = duration;
         _npc.IsPlayingAction = true;
@@ -1299,8 +1302,8 @@ public sealed unsafe class NpcAnimator
         IsRunning = false;
     }
 
-    /// <summary>四种人格的小动作偏好池（索引 = 人格枚举值）。空池 = 用通用池。</summary>
-    private readonly List<ushort>[] _personaPools = [new List<ushort>(), new List<ushort>(), new List<ushort>(), new List<ushort>()];
+    /// <summary>各人格的小动作偏好池（索引 = 人格枚举值）。空池 = 用通用池。</summary>
+    private readonly List<ushort>[] _personaPools = Array.ConvertAll(NpcPersonas.Names, _ => new List<ushort>());
 
     /// <summary>按人格挑一个小动作（自言自语时的肢体语言）。不同人格用不同的动作池，手感完全不同。</summary>
     public void PlayIdleGesture(int persona = -1)
@@ -1527,7 +1530,7 @@ public sealed unsafe class NpcAnimator
     private void UpdateIdleAutoRandom(float deltaTime)
     {
         // 挂机模式：坐姿不许被姿势系统换掉，整个自动切换冻结（计时不清零，退出挂机后照常续）。
-        if (SuppressPoseAutoSwitch || ObstaclePending)
+        if (SuppressPoseAutoSwitch || InConversation || ObstaclePending)
             return;
 
         if (IsWalking)
@@ -1618,6 +1621,11 @@ public sealed unsafe class NpcAnimator
             new[] { "不满", "愠怒", "摇头", "否定", "害羞", "捂脸", "表情：嘟嘴" },
             // 弱气：拘谨、小心翼翼
             new[] { "害羞", "捂脸", "点头", "行礼", "搓手", "慌张", "表情：担心" },
+            // 儒雅、痞气、冷峻、憨直
+            new[] { "行礼", "点头", "思考", "托眼镜", "表情：微笑" },
+            new[] { "招手", "挥手", "伸展", "张望", "打盹" },
+            new[] { "点头", "张望", "思考", "摇头" },
+            new[] { "挥手", "拍手", "干劲十足", "加油", "搓手", "点头" },
         };
 
         for (var persona = 0; persona < likes.Length && persona < _personaPools.Length; ++persona)

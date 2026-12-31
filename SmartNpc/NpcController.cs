@@ -41,6 +41,7 @@ public sealed unsafe class NpcController : IDisposable
 
     private readonly PlayerJumpDetector _playerJump = new();
     private readonly NpcSeparation _npcGroup = new();
+    internal NpcSocial Social { get; } = new();
     private NpcFactory.SpawnDrawState? _spawnDraw;
     private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
     private double _lastTime;
@@ -599,7 +600,7 @@ public sealed unsafe class NpcController : IDisposable
             _penumbraLastState = state;
             Core.PenumbraBridge.Trace(
                 $"索引={objectIndex} 回读：valid={(valid ? 1 : 0)} assigned={(assigned ? 1 : 0)} "
-                + $"实际={curId.ToString("N")}「{curName}」｜她名={(nameNow == wantedName ? "OK:\"" + nameNow + "\"" : "不符:\"" + nameNow + "\"")}"
+                + $"实际={curId.ToString("N")}「{curName}」｜名字={(nameNow == wantedName ? "OK:\"" + nameNow + "\"" : "不符:\"" + nameNow + "\"")}"
                 + $"｜目标({wantSource})={(wantId == Guid.Empty ? "无" : wantId.ToString("N") + "「" + _penumbra.Describe(wantId) + "」")}");
         }
 
@@ -807,7 +808,7 @@ public sealed unsafe class NpcController : IDisposable
             _brain.MaxIdleSeconds  = config.MaxIdleSeconds;
 
             // v0.18.45：气泡/台词用的名字 —— 配置名留空回退"她"，不把空串塞进台词前缀。
-            var shownName = Core.NpcNaming.EffectiveName(settings.Name, "她");
+            var shownName = Core.NpcNaming.EffectiveName(settings.Name, ((NpcBrain.Persona)config.Persona).Pronoun());
             if (_brain.Name != shownName)
                 _brain.Name = shownName;
 
@@ -1167,7 +1168,7 @@ public sealed unsafe class NpcController : IDisposable
         NpcHousing.Reset();   // 家具圆缓存一并清掉（v0.18.17）
 
         _framework?.Update += OnFrameworkUpdate;
-        Diag?.Write(BuildDiagnostics("已让她离开"));
+        Diag?.Write(BuildDiagnostics("已让 NPC 离开"));
     }
 
     /// <summary>把玩家当前的外观复制一份给她（最省心的默认长相）。</summary>
@@ -1198,7 +1199,7 @@ public sealed unsafe class NpcController : IDisposable
     {
         if (!Enum.TryParse<NpcBrain.Persona>(persona, out var parsed) || !Enum.IsDefined(parsed))
         {
-            _log.Information("[SmartNpc] 未知人格：{0}（可选：安静 / 元气 / 傲娇 / 弱气）", persona);
+            _log.Information("[SmartNpc] 未知人格：{0}（可选：{1}）", persona, string.Join(" / ", NpcPersonas.Names));
             return;
         }
 
@@ -1568,7 +1569,7 @@ public sealed unsafe class NpcController : IDisposable
         // ── v0.18.50 游戏内天气 / 时段取样 ──
         // ⚠️ 必须放在所有提前 return **之前**：她不在场时面板也要显示当前天气与艾时。
         // 内部 1 秒节流，代价可以忽略。
-        Core.NpcEnvironment.Update(_data, _delta);
+        Core.NpcEnvironment.Update(_data, _delta, _clientState?.TerritoryType ?? 0);
 
         // ── #5 可被选中为目标（v0.18.35 引入，v0.18.37 重写）──
         //
@@ -1670,6 +1671,7 @@ public sealed unsafe class NpcController : IDisposable
         // 副 NPC 都要照常被驱动，否则主 NPC 一送走副 NPC 就全部僵住。
         float? mirrorJump = null;
         _npcGroup.Clear();
+        Social.BeginFrame();
         var playerActive = true;
         // 共享输入必须先于任一槽位驱动。只有副 NPC 在场时也要刷新家具。
         if (player0 is not null && player0.Address != nint.Zero && _objectTable is not null
@@ -1689,7 +1691,7 @@ public sealed unsafe class NpcController : IDisposable
                 if (npcObjectPresent && _motion != null && _spawnDraw == null
                     && _lastTerritory == zone && _npc is { } leader && leader.Address != player0.Address)
                     _npcGroup.Add(0, _motion, NpcMotion.ToNumerics(((GameObject*)leader.Address)->Position));
-                companions.CollectPositions(_npcGroup, player0.Address, zone);
+                companions.CollectPositions(_npcGroup, player0.Address, zone, Social);
             }
             if ((npcObjectPresent && _motion is { FollowEnabled: true, MirrorJumpEnabled: true })
                 || SubNpcs?.HasJumpFollower == true)
@@ -1703,6 +1705,25 @@ public sealed unsafe class NpcController : IDisposable
             _playerGait.Reset();
             _playerJump.Reset();
             _afkPosValid = false;
+        }
+        // 主副槽共享同一帧采样。仅有副 NPC 时也要调度，先于所有移动和自动台词。
+        if (_config != null)
+        {
+            var zone = _clientState?.TerritoryType ?? 0;
+            if (npcObjectPresent && _npc is { IsAlive: true } primary && primary.Address != player0?.Address
+                && _spawnDraw == null && _lastTerritory == zone && _motion != null && _animator != null && _brain != null)
+                Social.Observe(0, primary, _motion, _animator, _brain,
+                    NpcMotion.ToNumerics(((GameObject*)primary.Address)->Position),
+                    !_config.JoinSocial || _settleTimer > 0 || _afk.Active || _invalidFrames > 0, _config.WeatherLines, _config.DayPhaseLines, _config.IdleActions, ((GameObject*)primary.Address)->Height);
+            var blocked = player0 == null || player0.Address == nint.Zero || player0.CurrentHp == 0
+                || _condition?[ConditionFlag.WatchingCutscene] == true
+                || _condition?[ConditionFlag.WatchingCutscene78] == true
+                || _condition?[ConditionFlag.Jumping] == true;
+            if (!blocked && (_config.SocialEnabled || Social.Busy))
+                foreach (var flag in AfkWatchFlags)
+                    if (flag != ConditionFlag.WaitingForDuty && _condition?[flag] == true) { blocked = true; break; }
+            Social.Update(_config, zone, player0?.Position ?? default, FrameDelta, blocked,
+                _playerGait.RawSpeed > .25f || mirrorJump.HasValue, NpcEnvironment.SocialWeatherId);
         }
         SubNpcs?.Tick(FrameDelta, mirrorJump, playerActive);
 
@@ -1785,6 +1806,7 @@ public sealed unsafe class NpcController : IDisposable
             if (_invalidFrames > 60)
             {
                 _log.Warning("[SmartNpc] NPC 对象已失效（换区或被游戏清理），已停止驱动，请重新召唤。");
+                NpcBalloon.Forget(_npc.Address);
                 _animator?.Silence();     // 只清托管状态，绝不碰原生字段
                 _appearance = null;
                 LastDesign  = null;
@@ -2000,11 +2022,11 @@ public sealed unsafe class NpcController : IDisposable
              || (_condition?[ConditionFlag.Fishing] ?? false);
 
             _behaviour.Update(playerDist, FrameDelta, _motion?.CurrentSpeed ?? 0, _playerGait.Velocity,
-                _motion is { CanRoam: true, Calling: false } && _animator is { Frozen: false });
+                _motion is { CanRoam: true, Calling: false, Socializing: false } && _animator is { Frozen: false });
 
             // 关键：目标点是**世界坐标**，而且"选点"与"走向点"分离 ——
             // 选完就认准那个坐标走到底，下一帧不会重置。
-            var goal = _motion?.Calling == true ? new MoveGoal(here, Gait.站立, here.Y)
+            var goal = _motion is { Calling: true } or { Socializing: true } ? new MoveGoal(here, Gait.站立, here.Y)
                 : _behaviour.Goal(here, playerPos, playerRotation, playerDist,
                     _animator is { Frozen: false } ? _motion : null);
 
@@ -2221,7 +2243,7 @@ public sealed unsafe class NpcController : IDisposable
             : !playerMoving;                                       // A 开：玩家走时永不插
 
         if (_behaviour is not null && _animator is not null
-            && !_afk.Active && _motion?.Calling != true && gestureGate && _motion is not ({ IsJumping: true } or { ObstaclePending: true }) && (_config?.IdleActions ?? true)
+            && !_afk.Active && _motion?.Calling != true && _motion?.Socializing != true && gestureGate && _motion is not ({ IsJumping: true } or { ObstaclePending: true }) && (_config?.IdleActions ?? true)
             && (_motion is null || !_motion.ExternallyMoved)   // v0.18.69.32：外部接管时别插小动作
             && !_animator.IsTurning   // ⚠️ 转身途中别插小动作：它走表情通路，会把转身动作冲掉
             && _behaviour.WantsIdleGesture(FrameDelta))
@@ -2519,7 +2541,7 @@ public sealed unsafe class NpcController : IDisposable
             respRow = 0;
         }
 
-        var note = string.Concat("[SmartNpc] 玩家对她做动作: 行号=", emoteId.ToString(),
+        var note = string.Concat("[SmartNpc] 玩家对 NPC 做动作: 行号=", emoteId.ToString(),
                                  " 名=\"", LastPlayerEmote, "\" 归类=", kind,
                                  " 回应PlayEmote=", respRow != 0 ? respRow.ToString() : "（走旧动作通路）");
         _log.Information(note);
@@ -2955,10 +2977,21 @@ public sealed unsafe class NpcController : IDisposable
             return;
         }
 
-        // ── v0.18.31「始终不注视玩家」：最高优先级，直接完全关闭注视 ──
-        if (_config?.NeverGazeAtPlayer ?? false)
+        // 呼唤到达时由 NPC 选中玩家，停留结束后恢复原有的自动注视规则。
+        // 传送当帧的 playerDist 仍是移动前的距离，因此先处理到达状态。
+        if (_motion is { Socializing: true } talking)
         {
-            ClearHeadTarget(character);
+            if (talking.SocialTarget != 0) SetHeadTarget(character, talking.SocialTarget);
+            else ClearHeadTarget(character);
+            return;
+        }
+        var facingCaller = _motion?.FacingCaller == true;
+        if (facingCaller || (_config?.NeverGazeAtPlayer ?? false))
+        {
+            if (facingCaller && playerEntityId is not (0 or 0xE0000000))
+                SetHeadTarget(character, playerEntityId);
+            else
+                ClearHeadTarget(character);
             _overflowMode   = 0;
             _overflowTimer  = 0f;
             _turningActive  = false;

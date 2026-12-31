@@ -17,7 +17,7 @@ namespace SmartNpc.Core;
 /// 阶段二（预留）：接入 LLM，把「当前情境 + 人格设定」喂进去生成台词。
 /// 接口已经留好——只要替换 <see cref="NextLine"/> 的实现，对话层不用动。
 /// </summary>
-public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
+public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator)
 {
     /// <summary>
     /// 人格档位。
@@ -39,6 +39,12 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
 
         /// <summary>小心翼翼：那个…… / 对不起 / 可以吗。怕给人添麻烦，但很依赖你。</summary>
         弱气,
+
+        // .75 新增男性组，保留女性组的存档编号 0～3。
+        儒雅 = 4,
+        痞气 = 5,
+        冷峻 = 6,
+        憨直 = 7,
     }
 
     public Persona CurrentPersona { get; set; } = Persona.元气;
@@ -207,7 +213,10 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
         CurrentPersona = persona;
 
         if (speak)
-            Speak(OpeningLine(persona), force: true);
+        {
+            if (persona.IsMale()) Greet();
+            else Speak(OpeningLine(persona), force: true);
+        }
 
         // 换人格后重排下一次闲聊的计时，否则还要等上一段的计时走完才看得出变化。
         var scale = PersonaPools.TryGetValue(persona, out var found) ? found.Chatter : 1f;
@@ -230,24 +239,34 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
                       string? actionName = null)
         => TrySpeakLine(line, force, weatherName, hour, actionName);
 
-    private bool TrySpeakLine(string line, bool force, string? weatherName, int hour, string? actionName)
+    private bool TrySpeakLine(string line, bool force, string? weatherName, int hour, string? actionName, object? session = null,
+        string? poolTemplate = null)
     {
         if (string.IsNullOrWhiteSpace(line)) return false;
-        if (!force && !_dialogue.Evaluate(new(LineCooldownSeconds, LineCooldownMaxSeconds,
-            false, "Automatic"), _elapsed).CanSpeak)
+        if (session == null && !force && (QuietForSocial || !_dialogue.Evaluate(new(LineCooldownSeconds, LineCooldownMaxSeconds,
+            false, "Automatic"), _elapsed).CanSpeak))
             return false;
 
         // v0.18.50：出口统一替换 {{称谓}}（玩家称谓可配置，默认"主人"）。
         // v0.18.51：再加 {天气} / {艾时}。v0.18.64：{{动作}}（玩家刚做的动作名）。
         line = NpcLines.Resolve(line, PlayerTitle, weatherName, hour, actionName);
 
+        _socialSpeaker = session;
+        if (force)
+        {
+            PlayerSpoke = true;
+            Praised = false;
+        }
         _speakingFor = 2.2f;
         IsSpeaking   = true;
         log.Debug("[SmartNpc] {0}：{1}", Name, line);
 
         // 台词只在头顶气泡显示。配音和动作仍按各自的开关触发。
         if ((BalloonEnabledOverride ?? BalloonTuning.Enabled) && _npc is { } bubbleNpc && bubbleNpc.Address != nint.Zero)
-            NpcBalloon.Show((Character*)bubbleNpc.Address, line, BalloonSecondsOverride ?? BalloonTuning.Seconds);
+        {
+            if (!NpcBalloon.ShowFor((Character*)bubbleNpc.Address, line, BalloonSecondsOverride ?? BalloonTuning.Seconds, session)
+                && session != null) return false;
+        }
 
         // 说话配音（v0.18.37：真正的角色语音 —— 走游戏自己的
         // VfxContainer.LoadCharacterSound，音色由 Character.Vfx.VoiceId 决定）。
@@ -267,9 +286,9 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
         // 匹配上了还要再过"命中概率"与"最小间隔"两道闸，不会句句比划。
         //
         // ⚠️ v0.17.4 沿用：「移动中不做动作」开着且她正在走 → 只说话不比划（推迟到停下）。
-        if (!SuppressGestureAndChatter && !animator.ExternalTakeover)
+        if (session == null && !SuppressGestureAndChatter && !animator.ExternalTakeover)
         {
-            var gesture = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride);
+            var gesture = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride, poolTemplate);
             if (gesture is not null)
                 // ⚠️ v0.18.53：时长**按时长分档**，不再一律 2.2 秒 ——
                 // 表情走的是 BaseOverride（基底动画，会循环），摇头那条约 1 秒摇一次，
@@ -295,7 +314,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
     /// <summary>打招呼：随机一句开场白，配一个动作。</summary>
     public void Greet()
     {
-        // v0.18.50：开场白并入台词库的「初见」桶（每种人格 4 条）。
+        // v0.18.50：开场白并入台词库的「初见」桶（每种人格 6 条）。
         var greetings = NpcLines.SceneLines(CurrentPersona, Scene.初见)
                      ?? ["……嗯。", "你好。", "来了。", "在呢。"];
 
@@ -338,7 +357,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
                 IsSpeaking = false;
         }
 
-        if (!AutoChatter)
+        if (!AutoChatter || QuietForSocial)
             return;
 
         // ⚠️ v0.17.4：「移动中不做动作」开着且她正在走 → 自动闲聊推迟，别边走边说。
@@ -477,11 +496,11 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
 
     /// <summary>天气变了（控制器只在真的变了时才叫）。</summary>
     public bool OnWeather(NpcLines.Weather kind, float cooldown = 120f)
-        => SpeakTopic("weather" + (int)kind, NpcLines.WeatherLines(CurrentPersona, kind), cooldown);
+        => !WeatherForSocial && SpeakTopic("weather" + (int)kind, NpcLines.WeatherLines(CurrentPersona, kind), cooldown);
 
     /// <summary>时段变了（白天 / 黄昏 / 夜晚）。</summary>
     public bool OnDayPhase(NpcLines.DayPhase phase, float cooldown = 300f)
-        => SpeakTopic("phase" + (int)phase, NpcLines.PhaseLines(CurrentPersona, phase), cooldown);
+        => !PhaseForSocial && SpeakTopic("phase" + (int)phase, NpcLines.PhaseLines(CurrentPersona, phase), cooldown);
 
     /// <summary>只响应新选中。持续选中、冷却内点击、关闭互动时的选中都不补发。</summary>
     public bool UpdateSelection(bool targeted, bool enabled)
@@ -510,7 +529,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
         if (string.IsNullOrWhiteSpace(weatherName))
             return false;
 
-        return SpeakTopic("weathername", NpcLines.WeatherNameLines(CurrentPersona), cooldown, weatherName);
+        return !WeatherForSocial && SpeakTopic("weathername", NpcLines.WeatherNameLines(CurrentPersona), cooldown, weatherName);
     }
 
     /// <summary>
@@ -547,8 +566,14 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
     /// <para>每个 NPC 的所有表情动作共用 2 秒冷却，控制器只在返回 true 时播放回应动作。</para>
     /// </summary>
     public bool OnEmote(string? emoteName, string[]? pool)
-        => TryRespond("emote" + (int)NpcEmoteReactions.KindFor(emoteName),
-            pool, ref _lastEmote, TimeSpan.FromSeconds(2), emoteName);
+    {
+        var kind = NpcEmoteReactions.KindFor(emoteName);
+        if (kind == NpcLines.React.称赞) pool = PraiseReplies(pool, emote: true);
+        if (!TryRespond("emote" + (int)kind, pool, ref _lastEmote, TimeSpan.FromSeconds(2), emoteName))
+            return false;
+        Praised = kind == NpcLines.React.称赞;
+        return true;
+    }
 
     private bool TryRespond(string key, string[]? pool, ref long? last, TimeSpan interval, string? actionName = null)
     {
@@ -574,6 +599,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
     public bool OnAsk(NpcLines.Ask topic, float cooldown = 3f)
     {
         var pool = NpcLines.AskLines(CurrentPersona, topic, NpcEnvironment.EorzeaHour);
+        if (topic == NpcLines.Ask.被夸奖) pool = PraiseReplies(pool, emote: false);
         if (pool is null || pool.Length == 0)
             return false;
 
@@ -583,6 +609,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
 
         if (!SpeakPool(key, pool, force: true, weatherName: NpcEnvironment.WeatherNoun,
             hour: NpcEnvironment.EorzeaHour)) return false;
+        Praised = topic == NpcLines.Ask.被夸奖;
         _topicCooldowns[key] = cooldown;
         return true;
     }
@@ -681,7 +708,7 @@ public sealed unsafe class NpcBrain(IPluginLog log, NpcAnimator animator)
         }
         if (chosen == null) return false;
         var line = jobName == null ? chosen : NpcJobLines.Decorate(chosen, CurrentPersona, jobName);
-        if (!TrySpeakLine(line, force, weatherName, hour, actionName)) return false;
+        if (!TrySpeakLine(line, force, weatherName, hour, actionName, poolTemplate: chosen)) return false;
         if (AvoidRepeatedLines)
         {
             recent ??= _recentLines[topic] = new(HistoryLimit);

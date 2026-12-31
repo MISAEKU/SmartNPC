@@ -44,6 +44,11 @@ internal static unsafe class NpcEnvironment
     /// <summary>Weather 表行号。</summary>
     public static uint RawWeatherId { get; private set; }
 
+    // 单人台词可沿用上次读数。双人开场只接受本区连续两次有效的天气。
+    internal static uint SocialWeatherId { get; private set; }
+    private static uint _weatherZone;
+    internal static int SocialHour { get; private set; } = -1;
+
     /// <summary>Weather 表里的名字（取得到才有）。</summary>
     public static string RawWeatherName { get; private set; } = string.Empty;
 
@@ -85,6 +90,7 @@ internal static unsafe class NpcEnvironment
 
     private static float _sampleTimer;
     private static bool _primed;
+    private static int _sampledSource, _sampledOverride;
 
     /// <summary>取样间隔（秒）。天气 8 艾小时一换，1 秒足够。</summary>
     private const float SampleInterval = 1f;
@@ -92,14 +98,27 @@ internal static unsafe class NpcEnvironment
     /// <summary>
     /// 每帧调用；内部按 <see cref="SampleInterval"/> 节流。
     /// </summary>
-    public static void Update(IDataManager? data, float deltaTime)
+    public static void Update(IDataManager? data, float deltaTime, uint zone)
     {
+        if (_weatherZone != zone)
+        {
+            _weatherZone = zone;
+            _sampleTimer = 0;
+        }
+        if (_sampledSource != DayPhaseSource || _sampledOverride != HourOverride)
+        {
+            _sampledSource = DayPhaseSource;
+            _sampledOverride = HourOverride;
+            _sampleTimer = 0;
+        }
         _sampleTimer -= deltaTime;
         if (_primed && _sampleTimer > 0f)
             return;
 
         _sampleTimer = SampleInterval;
         _primed      = true;
+        SocialWeatherId = 0;
+        SocialHour = -1;
 
         try
         {
@@ -108,6 +127,7 @@ internal static unsafe class NpcEnvironment
             if (wm is not null)
             {
                 uint id = wm->WeatherId;
+                SocialWeatherId = id;
                 if (id != RawWeatherId || RawWeatherName.Length == 0)
                 {
                     RawWeatherId   = id;
@@ -135,7 +155,11 @@ internal static unsafe class NpcEnvironment
             LastPhase   = Phase;
 
             Weather = ClassifyWeather(RawWeatherId, RawWeatherName);
-            Phase   = ClassifyHour(ResolveHour());
+            var hour = ResolveHour();
+            Phase = ClassifyHour(hour);
+            // 时段社交只认本次读数，手动钉住小时或切换来源不应触发新的一天。
+            if (HourOverride < 0 && (UseRealTime || fw != null && RawEorzeaSec > 0 && _unitDivisor > 0))
+                SocialHour = hour;
 
             LastError = string.Empty;
         }

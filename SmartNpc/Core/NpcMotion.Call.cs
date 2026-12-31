@@ -21,6 +21,7 @@ public sealed unsafe partial class NpcMotion
 
     private CallOrder? _call;
     internal bool Calling => _call != null;
+    internal bool FacingCaller => _call is { Hold: > 0f };
 
     internal void RequestCall()
     {
@@ -67,7 +68,7 @@ public sealed unsafe partial class NpcMotion
                 Halt(false);
                 return;
             }
-            FaceCaller(npc, current, dt);
+            FacePoint(npc, current, PlayerPosition, dt);
             return;
         }
 
@@ -128,7 +129,7 @@ public sealed unsafe partial class NpcMotion
             // 收齐最后一厘米的水平误差，脚下高度仍由步行贴地逻辑决定。
             var end = point with { Y = current.Y };
             if (end != current) MoveTo(npc, end, CurrentRotation);
-            FaceCaller(npc, end, dt);
+            FacePoint(npc, end, PlayerPosition, dt);
         }
     }
 
@@ -146,9 +147,9 @@ public sealed unsafe partial class NpcMotion
         return false;
     }
 
-    private void FaceCaller(NpcHandle npc, Vector3 current, float dt)
+    private void FacePoint(NpcHandle npc, Vector3 current, Vector3 target, float dt)
     {
-        var back = PlayerPosition - current;
+        var back = target - current;
         var previous = CurrentRotation;
         RotateTowards(npc, MathF.Atan2(back.X, back.Z), dt, Gait.站立);
         _restYaw = CurrentRotation;

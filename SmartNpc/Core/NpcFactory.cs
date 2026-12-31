@@ -264,6 +264,9 @@ public static unsafe class NpcFactory
     /// </summary>
     public static bool Despawn(NpcHandle handle)
     {
+        // 主、副 NPC 共用地址到期表。销毁前摘掉记录，防止重召后旧定时器收掉新气泡。
+        NpcBalloon.Forget(handle.Address);
+
         // ⚠️ 索引 0 是本地玩家，任何情况下都不许对它调用 DeleteObjectByIndex。
         if (handle.ObjectIndex == LocalPlayerIndex)
             return false;

@@ -1,0 +1,123 @@
+using Dalamud.Bindings.ImGui;
+using SmartNpc.Core;
+using static SmartNpc.UI.NpcUi;
+
+namespace SmartNpc.UI;
+
+public sealed unsafe partial class ConfigWindow
+{
+    // 只记录本次窗口的试演选择，不写入角色或队伍配置。
+    private int _speaker, _listener = 1, _topic, _story;
+
+    // 开关和结束按钮保留在滚动区上方，方便试演时随时停止。
+    private void DrawSocialHeader()
+    {
+        var enabled = _config.SocialEnabled;
+        var social = _controller.Social;
+        if (ImGui.Checkbox("启用伙伴社交", ref enabled))
+        {
+            _config.SocialEnabled = Edited(enabled);
+            if (!enabled) social.Stop();
+        }
+        BesideIfFits("结束本段");
+        ImGui.BeginDisabled(!social.Busy);
+        if (ImGui.Button("结束本段")) social.Stop();
+        ImGui.EndDisabled();
+        Wrapped(Gold, enabled ? social.Status : "全队社交已关闭，仍可调整下方设置。");
+    }
+
+    private void DrawSocial()
+    {
+        var c = _config;
+        var social = _controller.Social;
+        SubLabel("参与伙伴");
+        Note("勾选允许参与的角色。主 NPC 未召唤时，副 NPC 之间也能交谈。");
+        var slots = new string[Configuration.SubNpcSlotCount + 1];
+        for (int i = 0; i < slots.Length; i++)
+        {
+            var slot = i == 0 ? null : c.SubNpcs[i - 1];
+            var name = NpcNaming.EffectiveName(slot?.Name ?? c.NpcName, "未命名");
+            var label = i == 0 ? "主" : $"副 {i}";
+            slots[i] = $"{label} · {name} · {NpcPersonas.Label(slot?.Persona ?? c.Persona)}";
+            var join = slot?.JoinSocial ?? c.JoinSocial;
+            if (ImGui.Checkbox($"##socialJoin{i}", ref join))
+            {
+                if (slot == null) c.JoinSocial = Edited(join);
+                else slot.JoinSocial = Edited(join);
+            }
+            ImGui.SameLine();
+            Wrapped(join ? Jade : Muted, slots[i]);
+            if (c.SocialEnabled && join) Note(social.SlotStatus(i));
+        }
+
+        SubLabel("试演");
+        ImGui.BeginDisabled(social.Busy);
+        if (Pick("情景", ref _topic, NpcSocialLines.Topics)) _story = 0;
+        Pick("故事", ref _story, NpcSocialLines.Titles[_topic]);
+        Note(NpcSocialLines.Synopsis((SocialTopic)_topic, _story));
+        Pick("发起人", ref _speaker, slots);
+        Pick(_topic == (int)SocialTopic.Praise ? "被夸者" : "回应者", ref _listener, slots);
+        if (ImGui.SmallButton("交换两人")) (_speaker, _listener) = (_listener, _speaker);
+        BesideIfFits("试演一段");
+        bool Joined(int i) => i == 0 ? c.JoinSocial : c.SubNpcs[i - 1].JoinSocial;
+        var problem = !c.SocialEnabled ? "开启伙伴社交后可试演。"
+            : _speaker == _listener ? "请选择两名不同的伙伴。"
+            : !Joined(_speaker) || !Joined(_listener) ? "请先勾选两位伙伴参与社交。" : null;
+        ImGui.BeginDisabled(problem != null);
+        if (ImGui.Button("试演一段")) social.Preview(_speaker, _listener, (SocialTopic)_topic, _story);
+        ImGui.EndDisabled();
+        ImGui.EndDisabled();
+        Note(problem ?? "双方需在场并开启气泡，相距 0.8～4 米。试演不受天气、时段和自动开场选项限制，不计入历史。");
+
+        SubLabel("自动开场");
+        bool Toggle(string title, bool value) => ImGui.Checkbox(title, ref value) ? Edited(value) : value;
+        c.SocialRain = Toggle("开始下雨", c.SocialRain);
+        BesideIfFits("雨停", checkBox: true);
+        c.SocialAfterRain = Toggle("雨停", c.SocialAfterRain);
+        BesideIfFits("落雪", checkBox: true);
+        c.SocialSnow = Toggle("落雪", c.SocialSnow);
+        BesideIfFits("晴日", checkBox: true);
+        c.SocialSunny = Toggle("晴日", c.SocialSunny);
+        Hint("白天 8～16 时从其他已知天气转为碧空或晴朗。雨后转晴优先讲雨停故事。");
+        Note("双方需开启天气台词。只响应天气变化，进图时不触发。");
+        c.SocialDawn = Toggle("清晨", c.SocialDawn);
+        BesideIfFits("黄昏", checkBox: true);
+        c.SocialDusk = Toggle("黄昏", c.SocialDusk);
+        BesideIfFits("入夜", checkBox: true);
+        c.SocialNight = Toggle("入夜", c.SocialNight);
+        Note("双方需开启时段台词。沿用时段来源，进入 5 时、17 时或 19 时触发。");
+        c.SocialRest = Toggle("停留闲聊", c.SocialRest);
+        Hint("玩家停留 20 秒，伙伴站稳 2 秒。每次停留只尝试一次。");
+        BesideIfFits("夸奖接话", checkBox: true);
+        c.SocialPraise = Toggle("夸奖接话", c.SocialPraise);
+        Hint("保留被夸者对玩家的原回应，另一位伙伴随后接话。");
+        c.SocialGestures = !Toggle("仅说话和互看", !c.SocialGestures);
+        Hint("勾选后不做社交小动作。语音、口型、气泡仍使用各自的设置。");
+
+        int min = c.SocialMinSeconds, max = c.SocialMaxSeconds;
+        if (ImGui.BeginCombo("间隔预设", (min, max) switch
+            { (300, 480) => "安静", (120, 240) => "日常", (60, 100) => "活跃", _ => "自定义" }))
+        {
+            if (ImGui.Selectable("安静 · 5～8 分钟")) (min, max) = (300, 480);
+            if (ImGui.Selectable("日常 · 2～4 分钟")) (min, max) = (120, 240);
+            if (ImGui.Selectable("活跃 · 60～100 秒")) (min, max) = (60, 100);
+            ImGui.EndCombo();
+        }
+        if (ImGui.InputInt("最短间隔（秒）", ref min)) min = Math.Clamp(min, 30, 1800);
+        ImGui.InputInt("最长间隔（秒）", ref max);
+        max = Math.Clamp(max, min, 1800);
+        if (min != c.SocialMinSeconds || max != c.SocialMaxSeconds)
+            (c.SocialMinSeconds, c.SocialMaxSeconds) = Edited((min, max));
+        Note("从上段结束时起算，可自定义 30～1800 秒。");
+    }
+
+    private static bool Pick(string label, ref int selected, string[] options)
+    {
+        if (!ImGui.BeginCombo(label, options[selected])) return false;
+        int old = selected;
+        for (int i = 0; i < options.Length; i++)
+            if (ImGui.Selectable($"{options[i]}##choice{i}", i == selected)) selected = i;
+        ImGui.EndCombo();
+        return old != selected;
+    }
+}

@@ -11,7 +11,7 @@ namespace SmartNpc.UI;
 
 /// <summary>
 /// 单个副 NPC 的设置<b>子页</b>（v0.18.69.23 三轮，用户裁定）：
-/// 主设置窗口顶部横栏（<c>ImGui.TabBar</c>）四个子页之一 —— 主 NPC + 副 NPC 1/2/3。
+/// 主设置窗口顶部横栏（<c>ImGui.TabBar</c>）的副 NPC 选项卡。
 ///
 /// <para>外观、台词、待机姿势使用一次复制。带可空覆盖值的分组可以恢复跟随主 NPC，
 /// 编辑后仅覆盖当前项。语音和气泡单独按组继承。</para>
@@ -23,6 +23,7 @@ public sealed unsafe class SubNpcPanel
     private readonly Configuration _config;
     private readonly NpcController _controller;
     private readonly int _slot;
+    private int _lastPersona = -1;
 
     public SubNpcPanel(int slot, Configuration config, NpcController controller)
     {
@@ -106,7 +107,7 @@ public sealed unsafe class SubNpcPanel
         { s.Name = name; Touch(); }
         Hint(Tips.Name);
 
-        var picked = PersonaPicker(s.Persona);
+        var picked = PersonaPicker(s.Persona, ref _lastPersona);
         if (picked >= 0) { s.Persona = picked; Touch(); }
         ImGui.Spacing();
 

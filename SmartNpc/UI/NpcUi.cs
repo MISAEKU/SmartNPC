@@ -205,7 +205,6 @@ internal static class NpcUi
         return (columns, new Vector2(MathF.Max(1, cell), 0));
     }
 
-    internal static readonly string[] PersonaNames = ["安静", "元气", "傲娇", "弱气"];
     private static readonly (string Label, TryTopic Topic)[] Samples =
     [
         ("试说·天气##tryw", TryTopic.天气), ("试说·时段##tryp", TryTopic.时段),
@@ -287,19 +286,42 @@ internal static class NpcUi
     }
 
     /// <returns>点击的性格编号。选中项仍可再次点击，保留主 NPC 的开场白行为。</returns>
-    internal static int PersonaPicker(int current)
+    internal static int PersonaPicker(int current, ref int lastPersona)
     {
-        SubLabel("性格");
-        var (columns, size) = Grid("安静", 4);
+        SubLabel($"性格 · {NpcPersonas.Label(current)}");
+        Hint("切换栏目可以浏览性格。点选下方性格后生效，外观保持不变。");
+        if (!ImGui.BeginTabBar("##personaGroups")) return -1;
         var picked = -1;
-        for (var i = 0; i < PersonaNames.Length; ++i)
+        try
         {
-            if (i % columns != 0) ImGui.SameLine();
+            // 只在首次显示或指令、复制等改变配置时定位。平时浏览另一栏不触发切换和开场白。
+            for (var start = 0; start < NpcPersonas.Names.Length; start += NpcPersonas.PerGroup)
+            {
+                var selected = current >= start && current < start + NpcPersonas.PerGroup;
+                var flags = selected && lastPersona != current ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+                if (!ImGui.BeginTabItem(start == 0 ? "女性" : "男性", flags)) continue;
+                try { picked = PersonaButtons(current, start); }
+                finally { ImGui.EndTabItem(); }
+            }
+            lastPersona = current;
+        }
+        finally { ImGui.EndTabBar(); }
+        return picked;
+    }
+
+    private static int PersonaButtons(int current, int start)
+    {
+        var (columns, size) = Grid("安静", NpcPersonas.PerGroup);
+        var picked = -1;
+        for (var offset = 0; offset < NpcPersonas.PerGroup; ++offset)
+        {
+            var i = start + offset;
+            if (offset % columns != 0) ImGui.SameLine();
             bool selected = current == i;
             if (selected) ImGui.PushStyleColor(ImGuiCol.Button, Selected);
             try
             {
-                if (ImGui.Button(PersonaNames[i], size))
+                if (ImGui.Button(NpcPersonas.Names[i], size))
                     picked = i;
                 if (selected)
                 {

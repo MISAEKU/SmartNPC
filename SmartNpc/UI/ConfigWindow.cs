@@ -12,7 +12,7 @@ namespace SmartNpc.UI;
 /// <summary>
 /// 主 NPC 与三个副槽按同一顺序展示常用设置。高级诊断与全局选项在主页。
 /// </summary>
-public sealed unsafe class ConfigWindow : Window
+public sealed unsafe partial class ConfigWindow : Window
 {
     private readonly Configuration _config;
     private readonly NpcController _controller;
@@ -27,8 +27,7 @@ public sealed unsafe class ConfigWindow : Window
     private string _selectResult = string.Empty;
 
     /// <summary>
-    /// v0.18.69.23 二轮：三个副 NPC 的设置子页（主设置窗口横栏 TabBar 的后三个 Tab）。
-    /// 用户裁定：不再用独立浮动窗口 —— 一个设置窗口、四个子页（主 NPC + 三副）。
+    /// 主副 NPC 与全队伙伴社交共用顶部标签栏。
     /// </summary>
     private readonly SubNpcPanel[] _subPanels;
 
@@ -58,12 +57,13 @@ public sealed unsafe class ConfigWindow : Window
         if (!ImGui.BeginTabBar("SmartNpcNpcTabs")) return;
         try
         {
-            DrawSlot(_controller.HasNpc ? "主 NPC ●###main" : "主 NPC###main", null);
+            DrawTab(_controller.HasNpc ? "主 NPC ●###main" : "主 NPC###main", null);
             for (var i = 0; i < _subPanels.Length && i < _config.SubNpcs.Count; ++i)
             {
                 var mark = _controller.SubNpcs?.IsAlive(i) == true ? " ●" : "";
-                DrawSlot($"副 {i + 1}{mark}###subtab{i}", _subPanels[i]);
+                DrawTab($"副 {i + 1}{mark}###subtab{i}", _subPanels[i]);
             }
+            DrawTab("伙伴社交###social", null, team: true);
         }
         finally { ImGui.EndTabBar(); }
 
@@ -71,13 +71,14 @@ public sealed unsafe class ConfigWindow : Window
         ApplyLiveSettings();
     }
 
-    private void DrawSlot(string label, SubNpcPanel? sub)
+    private void DrawTab(string label, SubNpcPanel? sub, bool team = false)
     {
         if (!ImGui.BeginTabItem(label)) return;
         try
         {
             ImGui.Spacing();
-            if (sub == null) DrawHeader();
+            if (team) DrawSocialHeader();
+            else if (sub == null) DrawHeader();
             else sub.DrawHeader();
 
             if (_controller.SaveError is { } error)
@@ -99,7 +100,8 @@ public sealed unsafe class ConfigWindow : Window
                 ImGui.PushItemWidth(MathF.Max(4 * ImGui.GetFontSize(), MathF.Min(room * .55f, room - labelSpace)));
                 try
                 {
-                    if (sub == null) DrawMainSettings();
+                    if (team) DrawSocial();
+                    else if (sub == null) DrawMainSettings();
                     else sub.Draw();
                     ImGui.Spacing();
                 }
@@ -138,6 +140,8 @@ public sealed unsafe class ConfigWindow : Window
         }
     }
 
+    private int _lastPersona = -1;
+
     private void DrawMainBasicsBlock()
     {
         var name = _config.NpcName;
@@ -145,8 +149,8 @@ public sealed unsafe class ConfigWindow : Window
             _config.NpcName = Edited(name);
         Hint(Tips.Name);
 
-        var picked = PersonaPicker(_config.Persona);
-        if (picked >= 0) _controller.SetPersona(PersonaNames[picked]);
+        var picked = PersonaPicker(_config.Persona, ref _lastPersona);
+        if (picked >= 0) _controller.SetPersona(NpcPersonas.Names[picked]);
         ImGui.Spacing();
         // ── 玩家称谓（{{称谓}} 变量）──
         var title = _config.PlayerTitle ?? string.Empty;
@@ -450,7 +454,7 @@ public sealed unsafe class ConfigWindow : Window
     internal static void DrawFormation(Configuration config, SubNpcSetting? slot = null)
     {
         var (behind, side) = config.FollowCenter(slot);
-        var label = PersonaNames[slot?.Persona ?? config.Persona];
+        var label = NpcPersonas.Label(slot?.Persona ?? config.Persona);
         var avoidPlayer = slot?.AvoidPlayer ?? config.AvoidPlayer;
         var offset = NpcBehavior.FormationOffset(side, behind, avoidPlayer);
         var depth = offset.Y == 0 ? "并排" : $"{(offset.Y < 0 ? "前方" : "身后")} {MathF.Abs(offset.Y):F2} 米";
