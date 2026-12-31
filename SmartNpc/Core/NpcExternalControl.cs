@@ -17,12 +17,12 @@ internal sealed class SlappyInput(IDalamudPluginInterface pi)
     private readonly HashSet<int> _actors = new();
     private float _poseRetry, _liveRetry;
 
-    // GuestActors.Take 接受整张表，最后一次上报后 5 秒过期。按帧合并四槽，不能逐槽覆盖。
+    // GuestActors.Take 接受整张表，最后一次上报后 5 秒过期。按帧合并所有槽位，不能逐槽覆盖。
     private ICallGateSubscriber<int[], object>? _guests;
     private readonly record struct Guest(int Slot, int Index, nint Address);
-    private readonly List<Guest> _offered = new(4);
-    private readonly List<Guest> _published = new(4);
-    private readonly int[] _indices = new int[1 + Configuration.SubNpcSlotCount];
+    private readonly List<Guest> _offered = new(Configuration.ActorCount);
+    private readonly List<Guest> _published = new(Configuration.ActorCount);
+    private readonly int[] _indices = new int[Configuration.ActorCount];
     private float _renew, _retry;
     private string? _failure;
     private bool? _slappyEnabled, _dpsEnabled;

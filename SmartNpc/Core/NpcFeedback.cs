@@ -2,7 +2,7 @@ using Dalamud.Plugin.Services;
 
 namespace SmartNpc.Core;
 
-/// <summary>插件操作反馈。槽号 0 代表主 NPC，1～3 对应面板上的副 NPC。</summary>
+/// <summary>插件操作反馈。槽号 0 代表主 NPC，1～5 对应面板上的副 NPC。</summary>
 internal static class NpcFeedback
 {
     internal static string Status(bool present, float respawnSeconds, bool loading, NpcMotion? motion)

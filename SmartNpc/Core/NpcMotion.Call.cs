@@ -23,6 +23,8 @@ public sealed unsafe partial class NpcMotion
     internal bool Calling => _call != null;
     internal bool FacingCaller => _call is { Hold: > 0f };
 
+    internal void CancelCall() => _call = null;
+
     internal void RequestCall()
     {
         if (!ExternallyMoved && !Actor.Selected && !Actor.Anchored)

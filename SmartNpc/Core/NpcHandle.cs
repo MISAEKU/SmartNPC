@@ -22,7 +22,7 @@ public sealed class NpcHandle(ushort objectIndex, nint address, uint entityId, s
     public uint EntityId { get; private set; } = entityId;
 
     /// <summary>v0.18.45：游戏创建她时分配的名字（召唤瞬间抓拍）。
-    /// 配置名留空时，显示名回退到它 —— 也就是"未命名时显示默认 ID"。</summary>
+    /// 副 NPC 配置名留空时回退到它。</summary>
     public string GameAssignedName { get; } = gameAssignedName ?? string.Empty;
 
     public bool IsAlive => Address != nint.Zero;

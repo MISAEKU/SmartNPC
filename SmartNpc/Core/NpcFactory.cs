@@ -187,7 +187,7 @@ public static unsafe class NpcFactory
             // 保留原值即可；身份判断在插件里从不依赖 EntityId（只有日志/转头用玩家 Id）。
             var assignedEntityId = gameObject->EntityId;
 
-            // v0.18.45：召唤瞬间抓拍游戏分配的默认名 —— 配置名留空时显示名回退到它。
+            // v0.18.45：召唤时保存游戏分配的默认名，供副 NPC 留空时使用。
             var gameAssignedName = NpcNaming.ReadName((nint)gameObject);
 
             DiagnosticLog?.Invoke(

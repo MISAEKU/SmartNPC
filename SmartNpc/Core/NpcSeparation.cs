@@ -10,7 +10,7 @@ internal sealed class NpcSeparation
     private const float Clearance = 2 * NpcDetour.BodyRadius;
     private const float LookAhead = .30f;
     private readonly record struct Member(NpcMotion Motion, Vector3 Position, Vector3 Velocity);
-    private readonly Member[] _members = new Member[1 + Configuration.SubNpcSlotCount];
+    private readonly Member[] _members = new Member[Configuration.ActorCount];
 
     internal void Clear()
     {
@@ -29,7 +29,9 @@ internal sealed class NpcSeparation
     // 当召唤位置完全重合时，按槽位分配不同方向，避免两个角色每帧选中相同的一侧。
     private static Vector3 Axis(int slot) => slot switch
     {
-        0 => Vector3.UnitX, 1 => -Vector3.UnitX, 2 => Vector3.UnitZ, _ => -Vector3.UnitZ
+        0 => Vector3.UnitX, 1 => -Vector3.UnitX, 2 => Vector3.UnitZ, 3 => -Vector3.UnitZ,
+        4 => new(.70710678f, 0, .70710678f), 5 => new(-.70710678f, 0, -.70710678f),
+        _ => throw new ArgumentOutOfRangeException(nameof(slot)),
     };
 
     private readonly record struct Neighbour(Vector3 Away, float Distance, Vector3 Velocity);

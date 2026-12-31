@@ -148,6 +148,7 @@ public sealed unsafe class NpcAnimator
 
     /// <summary>当前是否处于挂机坐姿（供控制器做"坐姿被顶掉就重新坐下"的自愈判断）。</summary>
     public bool AfkSitActive { get; private set; }
+    internal bool ManualSit { get; set; }
 
     /// <summary>
     /// v0.18.69.21：姿势循环**真在播**的物理判据 ——
@@ -1043,6 +1044,8 @@ public sealed unsafe class NpcAnimator
 
     private bool PlayByTimeline(ushort timelineId, string label, float duration, bool idle = false)
     {
+        // 坐姿循环期间，站立动作不能覆盖坐姿。起手和循环恢复仍可执行。
+        if (ManualSit && !idle) return false;
         if (JumpActive || (idle && (_jumpPhase == 3 || ObstaclePending))) return false;
         if (_npc is not { IsAlive: true } || Frozen)   // 换区冻结期不许播
         {
@@ -1362,7 +1365,7 @@ public sealed unsafe class NpcAnimator
 
     private void ClearPlayback()
     {
-        AfkSitActive = SuppressPoseAutoSwitch = false;
+        ManualSit = AfkSitActive = SuppressPoseAutoSwitch = false;
         _locoAnnounced = _announcedTimeline = 0;
         _pendingStartingUp = false;
         _locoKickCooldown = 0;

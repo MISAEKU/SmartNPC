@@ -66,6 +66,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ISigScanner SigScanner        { get; private set; } = null!;
 
     /// <summary>v0.18.48：UI 访问（目标信息栏文本节点取证用，只读）。</summary>
+    [PluginService] internal static INamePlateGui NamePlates { get; private set; } = null!;
     [PluginService] internal static IGameGui GameGui          { get; private set; } = null!;
 
     /// <summary>
@@ -148,7 +149,13 @@ public sealed class Plugin : IDalamudPlugin
         });
 
         // v0.18.69.23 二轮（用户裁定）：副 NPC 的设置不再是独立浮动窗口 ——
-        // 全部收进主设置窗口顶部的横栏子页（主 NPC + 副 1/2/3 四个 Tab），见 SubNpcPanel。
+        // 在主设置窗口「角色」内选择槽位，见 SubNpcPanel。
+
+        Try("注册主 NPC 名牌刷新", () =>
+        {
+            ctl.RequestNamePlateRedraw = NamePlates.RequestRedraw;
+            NamePlates.OnNamePlateUpdate += ctl.UpdateNamePlate;
+        });
 
         Try("注册右键菜单", () => ContextMenu.OnMenuOpened += OnMenuOpened);
 
@@ -202,29 +209,28 @@ public sealed class Plugin : IDalamudPlugin
         MenuItem panel = new() { Name = "打开面板", OnClicked = _ => ctl.OpenPanel() };
         if (ctl.InteractionAt(address).Brain is not { } brain) return [panel];
         var pronoun = brain.CurrentPersona.Pronoun();
-        MenuItem Item(string name, NpcLines.Ask? topic = null) => new()
+        MenuItem Item(string name, NpcLines.Ask topic) => new()
         {
             Name = name,
             OnClicked = _ =>
             {
-                if (ctl.InteractionAt(address).Brain != brain) return;
-                if (topic.HasValue) brain.OnAsk(topic.Value);
-                else brain.Greet();
+                ctl.AskAt(address, brain, topic);
             },
         };
         return
         [
-            Item("打个招呼"), Item("询问天气", NpcLines.Ask.问天气), Item("询问时间", NpcLines.Ask.问时间),
+            Item("打个招呼", NpcLines.Ask.打招呼), Item("询问天气", NpcLines.Ask.问天气), Item("询问时间", NpcLines.Ask.问时间),
             Item("询问心情", NpcLines.Ask.问心情), Item($"夸夸{pronoun}", NpcLines.Ask.被夸奖),
             Item($"谢谢{pronoun}", NpcLines.Ask.被道谢), Item("摸摸头", NpcLines.Ask.被摸头),
-            Item($"让{pronoun}歇一会儿", NpcLines.Ask.歇息), Item("道别", NpcLines.Ask.告别),
+            Item($"让{pronoun}歇一会儿", NpcLines.Ask.歇息), Item("道别并送走", NpcLines.Ask.告别),
             new MenuItem
             {
-                Name = "呼唤",
+                Name = brain.Resting ? "歇息中，走远后起身" : "呼唤",
+                IsEnabled = !brain.Resting && !brain.Leaving,
                 OnClicked = _ =>
                 {
                     var current = ctl.InteractionAt(address);
-                    if (current.Brain == brain) current.Motion?.RequestCall();
+                    if (current.Brain == brain && !brain.Leaving && !brain.Resting) current.Motion?.RequestCall();
                 },
             },
             panel,
@@ -294,12 +300,11 @@ public sealed class Plugin : IDalamudPlugin
             if (pi is null)
             {
                 _diag?.Append("⚠ PluginInterface 为 null（服务探测已记录），改用默认配置。");
-                return new Configuration();
+                return SharedPreset.Create();
             }
 
-            var config = pi.GetPluginConfig() as Configuration ?? new Configuration();
-            config.Sanitize();
-            return config;
+            var saved = pi.GetPluginConfig() as Configuration;
+            return SharedPreset.Load(saved, saved == null ? pi.AssemblyLocation.DirectoryName : null);
         }
         catch (Exception ex)
         {
@@ -311,9 +316,7 @@ public sealed class Plugin : IDalamudPlugin
             try { Log?.Error(ex, "[SmartNpc] 读取配置失败，改用默认值。"); }
             catch { /* 日志服务不可用就算了，diag 里已经记全了 */ }
 
-            var fallback = new Configuration();
-            fallback.Sanitize();
-            return fallback;
+            return SharedPreset.Create();
         }
     }
 
@@ -468,6 +471,7 @@ public sealed class Plugin : IDalamudPlugin
         try { if (_config is not null) PluginInterface?.SavePluginConfig(_config); } catch { }
 
         try { ContextMenu.OnMenuOpened -= OnMenuOpened; } catch { }
+        try { if (_controller != null) NamePlates.OnNamePlateUpdate -= _controller.UpdateNamePlate; } catch { }
 
         // ⚠️ 必须同步收尾：IFramework 是插件作用域的，
         // 卸载时挂在它上面的 RunOnTick 回调会被 Dalamud 处置掉，再也不会执行。

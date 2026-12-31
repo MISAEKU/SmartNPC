@@ -37,7 +37,7 @@ internal static unsafe class NpcBalloon
 {
     private static readonly string FilePath = BuildPath();
 
-    // v0.18.69.22：多宿主 —— 主 NPC 与最多 3 个副 NPC 都可能同时说话，
+    // v0.18.69.22：多宿主 —— 主 NPC 与各副 NPC 都可能同时说话，
     // 单一 _owner 会互相顶掉气泡（后说的把先说的关了）。改按地址记一张到期表。
     private static readonly Dictionary<nint, (DateTime Until, object? Session)> _owners = new();
     private static DateTime _lastProbe = DateTime.MinValue;

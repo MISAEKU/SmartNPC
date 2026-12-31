@@ -10,8 +10,7 @@ using static SmartNpc.UI.NpcUi;
 namespace SmartNpc.UI;
 
 /// <summary>
-/// 单个副 NPC 的设置<b>子页</b>（v0.18.69.23 三轮，用户裁定）：
-/// 主设置窗口顶部横栏（<c>ImGui.TabBar</c>）的副 NPC 选项卡。
+/// 单个副 NPC 的角色设置。
 ///
 /// <para>外观、台词、待机姿势使用一次复制。带可空覆盖值的分组可以恢复跟随主 NPC，
 /// 编辑后仅覆盖当前项。语音和气泡单独按组继承。</para>
@@ -40,52 +39,45 @@ public sealed unsafe class SubNpcPanel
     /// <summary>任何会改配置的控件都调一下：1.5 秒后自动落盘。</summary>
     private void Touch() => _controller.QueueSave();
 
-    internal void DrawHeader()
+    internal void DrawSlotSwitch()
     {
         var s = S;
-        var manager = _controller.SubNpcs;
-        var alive = manager?.IsAlive(_slot) == true;
-        var name = NpcNaming.EffectiveName(s.Name, $"副 NPC {_slot + 1}");
-        var status = manager?.StatusText(_slot) ?? "副 NPC 服务未就绪";
-        if (!alive && !s.Enabled && manager != null) status = "槽位未启用";
-        if (StatusCard(name, status, alive, s.Enabled && manager != null,
-            alive && manager?.MotionOf(_slot)?.CollisionFailed == true))
-        {
-            if (alive) manager?.Dismiss(_slot);
-            else manager?.Summon(_slot);
-        }
-
         var enabled = s.Enabled;
-        if (ImGui.Checkbox($"启用槽位##subwen{_slot}", ref enabled))
+        if (ImGui.Checkbox("启用槽位", ref enabled))
         { s.Enabled = enabled; Touch(); }
-        Hint("启用后可以召唤。启动时自动召唤的开关在主 NPC 页。");
-
-        BesideIfFits("复制主 NPC 设置");
-        ImGui.BeginDisabled(manager == null);
-        if (ImGui.Button($"复制主 NPC 设置##wcopy{_slot}", new Vector2(-1f, 0f)))
-            manager?.CopyFromMain(_slot);
-        ImGui.EndDisabled();
-        Hint("保留名字和站位，复制性格、称谓、外观、台词和待机姿势。\n跟随、绕障、视线、演员、动画、语音和气泡等设置改为沿用主 NPC。");
+        Hint("启用后允许召唤。取消勾选不会送走已在场的伙伴。启动选项在「全局设置」。");
     }
 
-    public void Draw()
+    internal void DrawCopySettings()
+    {
+        if (!Header("复制主 NPC 设置", false)) return;
+        Note("保留名字和站位，覆盖性格、称谓、外观、台词和待机姿势。移动、视线、演员、动画、语音和气泡等设置将沿用主 NPC。");
+        ImGui.BeginDisabled(_controller.SubNpcs == null);
+        try
+        {
+            if (ImGui.Button("确认复制到当前副槽", new Vector2(-1f, 0f)))
+                _controller.SubNpcs?.CopyFromMain(_slot);
+        }
+        finally { ImGui.EndDisabled(); }
+    }
+
+    internal void DrawSection(ActorSection section)
     {
         var s = S;
-
-        if (Header("基本信息", open: true))   { ImGui.Indent(); DrawBasics(s);       ImGui.Unindent(); }
-        if (Header("外观与召唤", open: false)) { ImGui.Indent(); DrawDesign(s);       ImGui.Unindent(); }
-        if (Header("性格与台词", open: false)) { ImGui.Indent(); DrawLines(s);        ImGui.Unindent(); }
-        if (Header("待机姿势", open: false))   { ImGui.Indent(); DrawIdlePose(s);     ImGui.Unindent(); }
-        if (Header("跟随与瞬移", open: true)) { ImGui.Indent(); DrawFollow(s);       ImGui.Unindent(); }
-        if (Header("演员控制与 Slappy", open: true))
-        { ImGui.Indent(); DrawSlappy(s); ImGui.Unindent(); }
-        if (Header("绕障", open: false))      { ImGui.Indent(); DrawAvoid(s);        ImGui.Unindent(); }
-        if (Header("待机与视线", open: false))
-        { ImGui.Indent(); DrawIdleRhythm(s);   ImGui.Unindent(); }
-        if (Header("口型与动画", open: false)){ ImGui.Indent(); DrawAnim(s);         ImGui.Unindent(); }
-        if (Header("语音与气泡", open: false)){ ImGui.Indent(); DrawVoiceBalloon(s); ImGui.Unindent(); }
-        if (Header("动作", open: false))      { ImGui.Indent(); DrawActions();       ImGui.Unindent(); }
-
+        switch (section)
+        {
+            case ActorSection.Identity: DrawBasics(s); break;
+            case ActorSection.Appearance: DrawDesign(s); break;
+            case ActorSection.Follow: DrawFollow(s); break;
+            case ActorSection.Avoidance: DrawAvoid(s); break;
+            case ActorSection.Pose: DrawIdlePose(s); break;
+            case ActorSection.Idle: DrawIdleRhythm(s); break;
+            case ActorSection.Dialogue: DrawLines(s); break;
+            case ActorSection.Voice: DrawVoiceBalloon(s); break;
+            case ActorSection.Actions: DrawActions(); break;
+            case ActorSection.ActorControl: DrawSlappy(s); break;
+            case ActorSection.Animation: DrawAnim(s); break;
+        }
     }
 
     // ── 通用小组件 ──────────────────────────────────────────────
@@ -202,24 +194,27 @@ public sealed unsafe class SubNpcPanel
         { s.SceneReactions = scene; Touch(); }
 
         // 量程与主页一致（0~60 / 0.05~6 / 0~100）。
-        var cooldown = s.LineCooldownSeconds;
-        if (ImGui.SliderFloat($"台词最短间隔##wcd{_slot}", ref cooldown, 0f, 60f, "%.0f 秒"))
-        { s.LineCooldownSeconds = cooldown; Touch(); }
-        Hint(Tips.Cooldown);
+        if (M.ShowAdvancedSettings)
+        {
+            var cooldown = s.LineCooldownSeconds;
+            if (ImGui.SliderFloat($"台词最短间隔##wcd{_slot}", ref cooldown, 0f, 60f, "%.0f 秒"))
+            { s.LineCooldownSeconds = cooldown; Touch(); }
+            Hint(Tips.Cooldown);
 
-        var cooldownMax = MathF.Max(s.LineCooldownMaxSeconds, s.LineCooldownSeconds);
-        if (ImGui.SliderFloat($"台词最长间隔##wcdmax{_slot}", ref cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds, "%.0f 秒"))
-        { s.LineCooldownMaxSeconds = Math.Clamp(cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds); Touch(); }
+            var cooldownMax = MathF.Max(s.LineCooldownMaxSeconds, s.LineCooldownSeconds);
+            if (ImGui.SliderFloat($"台词最长间隔##wcdmax{_slot}", ref cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds, "%.0f 秒"))
+            { s.LineCooldownMaxSeconds = Math.Clamp(cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds); Touch(); }
 
-        var closeDist = s.CloseTouchDistance;
-        if (ImGui.SliderFloat($"贴近触发距离##wclose{_slot}", ref closeDist, 0.05f, 8f, "%.2f 米"))
-        { s.CloseTouchDistance = closeDist; Touch(); }
-        Hint(Tips.Close);
+            var closeDist = s.CloseTouchDistance;
+            if (ImGui.SliderFloat($"贴近触发距离##wclose{_slot}", ref closeDist, 0.05f, 8f, "%.2f 米"))
+            { s.CloseTouchDistance = closeDist; Touch(); }
+            Hint(Tips.Close);
 
-        var gChance = s.GestureChancePercent;
-        if (ImGui.SliderFloat($"说话时做动作的概率##wgch{_slot}", ref gChance, 0f, 100f, "%.0f%%"))
-        { s.GestureChancePercent = gChance; Touch(); }
-        Hint(Tips.Gesture);
+            var gChance = s.GestureChancePercent;
+            if (ImGui.SliderFloat($"说话时做动作的概率##wgch{_slot}", ref gChance, 0f, 100f, "%.0f%%"))
+            { s.GestureChancePercent = gChance; Touch(); }
+            Hint(Tips.Gesture);
+        }
 
         var emoteReact = s.EmoteReactions;
         if (ImGui.Checkbox($"回应表情动作##wemote{_slot}", ref emoteReact))
@@ -283,6 +278,7 @@ public sealed unsafe class SubNpcPanel
         if (ImGui.Checkbox($"随机切换姿势##wrandom{_slot}", ref autoRandom))
         { s.IdleAutoRandom = autoRandom; Touch(); }
 
+        if (!M.ShowAdvancedSettings) return;
         var relax = Math.Clamp(s.IdleRelaxSeconds, 0f, 120f);
         if (ImGui.SliderFloat($"待机前等待##wrelax{_slot}", ref relax, 0f, 120f, "%.0f 秒"))
         { s.IdleRelaxSeconds = Math.Clamp(relax, 0f, 600f); Touch(); }
@@ -337,12 +333,23 @@ public sealed unsafe class SubNpcPanel
         }
         Hint(Tips.MirrorJump);
         var side = Math.Clamp(s.FollowSide, -6f, 6f);
+        var behind = Math.Clamp(s.FollowBehind, -6f, 6f);
+        if (ConfigWindow.DrawFormationPreset($"sub{_slot}", ref side, ref behind))
+        {
+            s.FollowSide = side;
+            s.FollowBehind = behind;
+            Touch();
+        }
+        if (!M.ShowAdvancedSettings)
+        {
+            ConfigWindow.DrawFormation(M, s);
+            return;
+        }
         if (ImGui.SliderFloat($"侧向站位##wside{_slot}", ref side, -6f, 6f, "%.2f 米"))
         { s.FollowSide = side; Touch(); }
         Hint(Tips.Side);
 
-        // 站位是这个槽位自己的（三槽错开用），没有跟随语义。量程与主页一致（-6~6，负值=站前面）。
-        var behind = Math.Clamp(s.FollowBehind, -6f, 6f);
+        // 站位是这个槽位自己的（各槽错开用），没有跟随语义。量程与主页一致（-6~6，负值=站前面）。
         if (ImGui.SliderFloat($"身后距离##wbehind{_slot}", ref behind, -6f, 6f, "%.2f 米"))
         { s.FollowBehind = behind; Touch(); }
         Hint(Tips.Behind);
@@ -477,6 +484,7 @@ public sealed unsafe class SubNpcPanel
         { s.AllowJump = jump; Touch(); }
         Hint(Tips.ObstacleJump);
 
+        if (!M.ShowAdvancedSettings) return;
         var detourDur = s.DetourDuration ?? M.DetourDuration;
         if (ImGui.SliderFloat($"检查直线路径##wdet{_slot}", ref detourDur, 0.3f, 3f, "%.1f 秒"))
         { s.DetourDuration = detourDur; Touch(); }
@@ -504,6 +512,7 @@ public sealed unsafe class SubNpcPanel
                 s.AfkTimeoutSeconds = null;
                 s.RoamRange                = null;
                 s.RoamMin                  = null;
+                s.RoamIntervalMin = s.RoamIntervalMax = null;
                 s.IdleGestureMin           = null;
                 s.IdleGestureMax           = null;
                 s.BlockGesturesWhileMoving = null;
@@ -526,18 +535,26 @@ public sealed unsafe class SubNpcPanel
         { s.IdleActions = actions; Touch(); }
 
         // 量程与主页一致：游荡 1~20、小动作 1~60 / 2~180。
-        var roamMax = s.RoamRange ?? M.RoamRange;
-        if (ImGui.SliderFloat($"游荡范围##wrr{_slot}", ref roamMax, 1f, 20f, "%.1f 米"))
-        { s.RoamRange = roamMax; Touch(); }
-        ConfigWindow.DrawRoamHint(M.LookAroundAfter);
+        if (M.ShowAdvancedSettings)
+        {
+            var roamMax = s.RoamRange ?? M.RoamRange;
+            if (ImGui.SliderFloat($"游荡范围##wrr{_slot}", ref roamMax, 1f, 20f, "%.1f 米"))
+            { s.RoamRange = roamMax; Touch(); }
+            ConfigWindow.DrawRoamHint(M.LookAroundAfter);
+            int rMin = s.RoamIntervalMin ?? M.RoamIntervalMin, rMax = s.RoamIntervalMax ?? M.RoamIntervalMax;
+            if (ConfigWindow.DrawRoamInterval(ref rMin, ref rMax))
+            { (s.RoamIntervalMin, s.RoamIntervalMax) = (rMin, rMax); Touch(); }
+            if (s.RoamIntervalMin != null && ImGui.SmallButton($"间隔沿用主 NPC##roamInherit{_slot}"))
+            { s.RoamIntervalMin = s.RoamIntervalMax = null; Touch(); }
 
-        var gMin = s.IdleGestureMin ?? M.IdleGestureMin;
-        if (ImGui.SliderFloat($"小动作最短间隔##wgmn{_slot}", ref gMin, 1f, 60f, "%.0f 秒"))
-        { s.IdleGestureMin = MathF.Max(1f, gMin); Touch(); }
+            var gMin = s.IdleGestureMin ?? M.IdleGestureMin;
+            if (ImGui.SliderFloat($"小动作最短间隔##wgmn{_slot}", ref gMin, 1f, 60f, "%.0f 秒"))
+            { s.IdleGestureMin = MathF.Max(1f, gMin); Touch(); }
 
-        var gMax = MathF.Max(gMin + 1f, s.IdleGestureMax ?? M.IdleGestureMax);
-        if (ImGui.SliderFloat($"小动作最长间隔##wgmx{_slot}", ref gMax, MathF.Max(2f, gMin + 1f), 180f, "%.0f 秒"))
-        { s.IdleGestureMax = MathF.Max((s.IdleGestureMin ?? M.IdleGestureMin) + 1f, gMax); Touch(); }
+            var gMax = MathF.Max(gMin + 1f, s.IdleGestureMax ?? M.IdleGestureMax);
+            if (ImGui.SliderFloat($"小动作最长间隔##wgmx{_slot}", ref gMax, MathF.Max(2f, gMin + 1f), 180f, "%.0f 秒"))
+            { s.IdleGestureMax = MathF.Max((s.IdleGestureMin ?? M.IdleGestureMin) + 1f, gMax); Touch(); }
+        }
 
         var blockMoving = s.BlockGesturesWhileMoving ?? M.BlockGesturesWhileMoving;
         if (ImGui.Checkbox($"移动时不做动作##wbm{_slot}", ref blockMoving))
@@ -567,7 +584,7 @@ public sealed unsafe class SubNpcPanel
         Hint(Tips.Gaze);
 
         // 自然张望参数（「始终注视玩家」不勾选时生效）。量程与主页一致。
-        if (!alwaysGaze && !never)
+        if (M.ShowAdvancedSettings && !alwaysGaze && !never)
         {
             var lookPct = s.GazeLookPercent ?? M.GazeLookPercent;
             if (ImGui.SliderFloat($"注视概率##wgazepct{_slot}", ref lookPct, 0f, 100f, "%.0f%%"))
@@ -599,15 +616,18 @@ public sealed unsafe class SubNpcPanel
         Hint(Tips.Never);
 
         // 量程与主页一致：转幅 20~160、转身概率 0~100。
-        var headLimit = s.HeadTurnLimitDeg ?? M.HeadTurnLimitDeg;
-        if (ImGui.SliderFloat($"最大转头角度##wheadlimit{_slot}", ref headLimit, 20f, 160f, "%.0f°"))
-        { s.HeadTurnLimitDeg = headLimit; Touch(); }
-        Hint(Tips.TurnLimit);
+        if (M.ShowAdvancedSettings)
+        {
+            var headLimit = s.HeadTurnLimitDeg ?? M.HeadTurnLimitDeg;
+            if (ImGui.SliderFloat($"最大转头角度##wheadlimit{_slot}", ref headLimit, 20f, 160f, "%.0f°"))
+            { s.HeadTurnLimitDeg = headLimit; Touch(); }
+            Hint(Tips.TurnLimit);
 
-        var chance = s.TurnChancePercent ?? M.TurnChancePercent;
-        if (ImGui.SliderFloat($"超出角度时转身概率##wturnchance{_slot}", ref chance, 0f, 100f, "%.0f%%"))
-        { s.TurnChancePercent = chance; Touch(); }
-        Hint(Tips.TurnChance);
+            var chance = s.TurnChancePercent ?? M.TurnChancePercent;
+            if (ImGui.SliderFloat($"超出角度时转身概率##wturnchance{_slot}", ref chance, 0f, 100f, "%.0f%%"))
+            { s.TurnChancePercent = chance; Touch(); }
+            Hint(Tips.TurnChance);
+        }
 
         SubLabel("挂机模式");
         var afk = s.AfkModeEnabled ?? M.AfkModeEnabled;
@@ -631,8 +651,8 @@ public sealed unsafe class SubNpcPanel
         var targetable = s.TargetableByPlayer ?? M.TargetableByPlayer;
         if (ImGui.Checkbox($"允许鼠标或 Tab 选中##wtargetable{_slot}", ref targetable))
         { s.TargetableByPlayer = targetable; Touch(); }
-        Hint("点击补选开关在主 NPC 页，对所有 NPC 生效。");
-        Note("战斗时是否仍可选中 SNPC 由主 NPC 页统一控制。");
+        Hint("点击补选开关在「全局设置」，对所有 NPC 生效。");
+        Note("战斗时是否仍可选中 SNPC 在「全局设置」统一调整。");
     }
 
     // ── 口型与动画（量程 1:1 照主页台词组的口型 + 高级组的转身速度）──
@@ -654,6 +674,7 @@ public sealed unsafe class SubNpcPanel
         { s.LipSyncEnabled = lipSync; Touch(); }
         Hint(Tips.Lips);
 
+        if (!M.ShowAdvancedSettings) return;
         if (lipSync)
         {
             // 量程与主页一致：0.05~0.6。
@@ -695,26 +716,29 @@ public sealed unsafe class SubNpcPanel
         if (ImGui.Checkbox($"说话时发声##wvon{_slot}", ref vOn))
         { s.DetachVoice(M); s.VoiceEnabled = vOn; Touch(); }
 
-        var preset = s.VoiceInherit ? M.VoicePresetId : s.VoicePresetId;
-        if (ImGui.SliderInt($"嗓音##wvp{_slot}", ref preset, 0, 24, preset == 0 ? "沿用外观来源" : "%d"))
-        { s.DetachVoice(M); s.VoicePresetId = Math.Clamp(preset, 0, 255); Touch(); }
-        Hint(Tips.Voice);
-
-        var line = s.VoiceInherit ? M.VoiceLineId : s.VoiceLineId;
-        if (ImGui.SliderInt($"声音编号##wvl{_slot}", ref line, 0, 40, line == 0 ? "不发声" : "%d"))
-        { s.DetachVoice(M); s.VoiceLineId = Math.Clamp(line, 0, 9999); Touch(); }
-        Hint(Tips.VoiceLine);
-
-        BesideIfFits("试听");
-        if (ImGui.SmallButton($"试听##wva{_slot}"))
+        if (M.ShowAdvancedSettings)
         {
-            var addr = _controller.SubNpcs?.NpcAddressOf(_slot) ?? nint.Zero;
-            if (addr != nint.Zero)
+            var preset = s.VoiceInherit ? M.VoicePresetId : s.VoicePresetId;
+            if (ImGui.SliderInt($"嗓音##wvp{_slot}", ref preset, 0, 24, preset == 0 ? "沿用外观来源" : "%d"))
+            { s.DetachVoice(M); s.VoicePresetId = Math.Clamp(preset, 0, 255); Touch(); }
+            Hint(Tips.Voice);
+
+            var line = s.VoiceInherit ? M.VoiceLineId : s.VoiceLineId;
+            if (ImGui.SliderInt($"声音编号##wvl{_slot}", ref line, 0, 40, line == 0 ? "不发声" : "%d"))
+            { s.DetachVoice(M); s.VoiceLineId = Math.Clamp(line, 0, 9999); Touch(); }
+            Hint(Tips.VoiceLine);
+
+            BesideIfFits("试听");
+            if (ImGui.SmallButton($"试听##wva{_slot}"))
             {
-                NpcVoice.Audition((Character*)addr, Math.Max(0, line));
+                var addr = _controller.SubNpcs?.NpcAddressOf(_slot) ?? nint.Zero;
+                if (addr != nint.Zero)
+                {
+                    NpcVoice.Audition((Character*)addr, Math.Max(0, line));
+                }
             }
+            Hint(Tips.Preview);
         }
-        Hint(Tips.Preview);
 
         SubLabel("头顶气泡");
 
@@ -729,6 +753,7 @@ public sealed unsafe class SubNpcPanel
         { s.DetachBalloon(M); s.BalloonEnabled = bOn; Touch(); }
         Hint(Tips.Balloon);
 
+        if (!M.ShowAdvancedSettings) return;
         // 量程与主页一致：0.5~30。
         var bSec = s.BalloonInherit ? M.BalloonSeconds : s.BalloonSeconds;
         if (ImGui.SliderFloat($"停留时长##wbsec{_slot}", ref bSec, 0.5f, 30f, "%.1f"))

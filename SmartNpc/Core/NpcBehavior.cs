@@ -106,6 +106,21 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
 
     /// <summary>游荡最远能走多远（米，相对锚点）。</summary>
     public float RoamRange { get; set; } = 7f;
+    private (int Min, int Max) _roamInterval;
+    private int _roamWait;
+    internal void SetRoamInterval(int min, int max)
+    {
+        var interval = Configuration.RoamInterval(min, max);
+        if (interval == _roamInterval) return;
+        _roamInterval = interval;
+        if (_sinceRoam >= 0 && Current != Behaviour.游荡) RollRoamWait();
+    }
+
+    private void RollRoamWait()
+    {
+        var (min, max) = _roamInterval;
+        _roamWait = min == max ? min : _random.Next(min, max + 1);
+    }
 
     /// <summary>游荡至少要离开玩家多远（米）。</summary>
     public float RoamMin { get; set; } = 2.0f;
@@ -179,6 +194,7 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
     internal const float IdleWaitVariation = .6f;
     private const float RoamTimeout = 20f;
     private float _idleFor, _idleWait;
+    private float _sinceRoam = -1f; // 尚未游荡。首次站定保留原来的随机等待。
     private bool _chatted, _restingAway;
     private Vector3 _roamTarget, _home;
     private enum RoamPhase { Choose, Outbound, Pause, Returning }
@@ -203,6 +219,7 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
         _secondarySettled = false;
         _playerStillFor = _stateFor = StateElapsed = 0;
         Enter(Behaviour.跟随);
+        _sinceRoam = -1f;
     }
 
     internal void SettleSecondary(Vector3 here)
@@ -219,6 +236,12 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
 
         if (next == Behaviour.待机 && Current != Behaviour.观望)
             _idleNearestGap = _playerGap;
+        // 出发、歇脚与折返合计一次。找不到落点时退回原有待机节奏，避免每帧重新选点。
+        if (Current == Behaviour.游荡)
+        {
+            _sinceRoam = _roamPhase == RoamPhase.Choose ? -1f : 0f;
+            if (_sinceRoam == 0f) RollRoamWait();
+        }
         Current = next;
         if (next != Behaviour.跟随) _followGait.Reset();
         _stateFor = StateElapsed = _idleFor = 0f;
@@ -264,6 +287,7 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
         _formation = formation;
         _lastFollowRadius = FollowRadius;
         var delta = Math.Clamp(deltaTime, 0f, 0.25f);
+        if (_sinceRoam >= 0f && Current != Behaviour.游荡) _sinceRoam += delta;
         _stateFor += delta;
         StateElapsed = _stateFor;
         var still = PlayerStill;
@@ -332,6 +356,12 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
             {
                 _chatted = true;
                 Enter(Behaviour.搭话);
+            }
+            else if (_roamWait > 0 && _sinceRoam >= 0f)
+            {
+                // 间隔与待机并行，到点仍须能移动。社交、呼唤和跟随优先，不积攒次数。
+                if (_sinceRoam >= _roamWait && _idleFor >= .5f)
+                    Enter(Behaviour.游荡);
             }
             else if (_idleFor >= _idleWait)
                 Enter(_random.NextSingle() < Math.Clamp(RoamAfterIdleChance, 0f, 1f)

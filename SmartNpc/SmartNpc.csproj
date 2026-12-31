@@ -24,7 +24,7 @@
   </Target>
 
   <PropertyGroup>
-    <Version>0.18.69.77</Version>
+    <Version>0.18.69.81</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SmartNpc</AssemblyName>
     <RootNamespace>SmartNpc</RootNamespace>
@@ -35,8 +35,8 @@
     <!-- 以下是会被 DalamudPackager 写进 SmartNpc.json 的字段 -->
     <Author>MISAEKU</Author>
     <Name>Smart Npc</Name>
-    <Punchline>召唤最多 4 个 NPC，可设置跟随、外观、动作和台词。</Punchline>
-    <Description>输入 /smartnpc 打开面板。主 NPC 和 3 个副 NPC 可以分别设置名字、性格、站位和 Glamourer 外观设计。NPC 仅在本地显示，不参与战斗、制作或任务。</Description>
+    <Punchline>召唤最多 6 个 NPC，可设置跟随、外观、动作和台词。</Punchline>
+    <Description>输入 /smartnpc 打开面板。主 NPC 和 5 个副 NPC 可以分别设置名字、性格、站位和 Glamourer 外观设计。NPC 仅在本地显示，不参与战斗、制作或任务。</Description>
     <RepoUrl>https://github.com/MISAEKU/SmartNPC</RepoUrl>
     <Tags>npc;companion;pet;glamour;cosmetic;roleplay</Tags>
     <CategoryTags>other</CategoryTags>

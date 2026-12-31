@@ -6,6 +6,7 @@ public sealed unsafe partial class NpcBrain
     internal bool PhaseForSocial { get; set; }
     internal bool QuietForSocial { get; set; }
     internal bool PlayerSpoke { get; set; }
+    internal SocialTopic? InteractionTopic { get; set; }
     internal bool Praised { get; set; }
     internal bool SocialPraiseEnabled { get; set; }
 
@@ -17,7 +18,6 @@ public sealed unsafe partial class NpcBrain
         return (uint)CurrentPersona < table.Length ? table[(int)CurrentPersona] : normal;
     }
 
-    internal bool AutomaticReady => _dialogue.Ready(_elapsed);
     internal bool HasSocialBalloon => BalloonEnabledOverride ?? BalloonTuning.Enabled;
     internal float SocialSeconds => Math.Clamp(BalloonSecondsOverride ?? BalloonTuning.Seconds, .5f, 30f);
 
@@ -28,7 +28,7 @@ public sealed unsafe partial class NpcBrain
     internal bool SpeakSocial(string line, object session, bool gesture)
     {
         if (!HasSocialBalloon || !TrySpeakLine(line, false, null, -1, null, session)) return false;
-        if (gesture && animator is { Frozen: false, ExternalTakeover: false, IsBusy: false, IsTurning: false })
+        if (gesture && !Resting && animator is { Frozen: false, ExternalTakeover: false, IsBusy: false, IsTurning: false })
         {
             var action = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride);
             if (action != null && animator.Play(action, NpcGesture.DurationFor(action)))

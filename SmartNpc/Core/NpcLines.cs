@@ -141,6 +141,7 @@ public static partial class NpcLines
         被摸头,
         歇息,
         告别,
+        打招呼,
     }
 
     /// <summary>
@@ -1088,6 +1089,10 @@ public static partial class NpcLines
     /// </summary>
     public static string[]? AskLines(NpcBrain.Persona persona, Ask topic, int hour = -1)
     {
+        // 右键招呼与召唤初见分开。未知艾时时保留原有不报时的回应。
+        if ((topic != Ask.问时间 || hour >= 0) && NpcDirectLines.Ask(persona, topic) is { } direct)
+            return direct;
+
         if (!AskPools.TryGetValue(persona, out var by) || !by.TryGetValue(topic, out var lines))
             return null;
 
@@ -1121,10 +1126,10 @@ public static partial class NpcLines
 
         var text = line;
 
-        if (text.Contains(TitleToken, StringComparison.Ordinal))
+        if (text.Contains("{称谓}", StringComparison.Ordinal))
         {
             var use = string.IsNullOrWhiteSpace(title) ? DefaultTitle : title.Trim();
-            text = text.Replace(TitleToken, use, StringComparison.Ordinal);
+            text = text.Replace(TitleToken, use, StringComparison.Ordinal).Replace("{称谓}", use, StringComparison.Ordinal);
         }
 
         if (text.Contains(WeatherToken, StringComparison.Ordinal))
@@ -1244,6 +1249,7 @@ public static partial class NpcLines
         Ask.被道谢 => "被道谢",
         Ask.被摸头 => "被摸头",
         Ask.歇息 => "歇息",
+        Ask.打招呼 => "打招呼",
         _ => "告别",
     };
 }

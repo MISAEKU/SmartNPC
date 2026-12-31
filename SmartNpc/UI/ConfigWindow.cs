@@ -10,7 +10,7 @@ using static SmartNpc.UI.NpcUi;
 namespace SmartNpc.UI;
 
 /// <summary>
-/// 主 NPC 与三个副槽按同一顺序展示常用设置。高级诊断与全局选项在主页。
+/// 角色各自保留设置，全队选项见「全局设置」。
 /// </summary>
 public sealed unsafe partial class ConfigWindow : Window
 {
@@ -27,13 +27,14 @@ public sealed unsafe partial class ConfigWindow : Window
     private string _selectResult = string.Empty;
 
     /// <summary>
-    /// 主副 NPC 与全队伙伴社交共用顶部标签栏。
+    /// 副 NPC 按槽保留动作搜索和性格选择状态。
     /// </summary>
     private readonly SubNpcPanel[] _subPanels;
 
     public ConfigWindow(Configuration config, NpcController controller)
         : base("智能 NPC###SmartNpcConfig")
     {
+        config.Sanitize();
         _config     = config;
         _controller = controller;
 
@@ -41,104 +42,16 @@ public sealed unsafe partial class ConfigWindow : Window
         for (var i = 0; i < Configuration.SubNpcSlotCount; ++i)
             _subPanels[i] = new SubNpcPanel(i, config, controller);
 
-        Size = new Vector2(510f, 690f);
+        Size = new Vector2(556f, 712f);
         SizeConstraints = new WindowSizeConstraints
         {
             MinimumSize = new Vector2(400f, 420f),
-            MaximumSize = new Vector2(700f, 900f),
+            MaximumSize = new Vector2(840f, 1000f),
         };
     }
 
     public override void PreDraw() => PushTheme();
     public override void PostDraw() => PopTheme();
-
-    public override void Draw()
-    {
-        if (!ImGui.BeginTabBar("SmartNpcNpcTabs")) return;
-        try
-        {
-            DrawTab(_controller.HasNpc ? "主 NPC ●###main" : "主 NPC###main", null);
-            for (var i = 0; i < _subPanels.Length && i < _config.SubNpcs.Count; ++i)
-            {
-                var mark = _controller.SubNpcs?.IsAlive(i) == true ? " ●" : "";
-                DrawTab($"副 {i + 1}{mark}###subtab{i}", _subPanels[i]);
-            }
-            DrawTab("伙伴社交###social", null, team: true);
-        }
-        finally { ImGui.EndTabBar(); }
-
-        DrawFooter();
-        ApplyLiveSettings();
-    }
-
-    private void DrawTab(string label, SubNpcPanel? sub, bool team = false)
-    {
-        if (!ImGui.BeginTabItem(label)) return;
-        try
-        {
-            ImGui.Spacing();
-            if (team) DrawSocialHeader();
-            else if (sub == null) DrawHeader();
-            else sub.DrawHeader();
-
-            if (_controller.SaveError is { } error)
-            {
-                Wrapped(Warning, error);
-                BesideIfFits("重试保存");
-                if (ImGui.SmallButton("重试保存")) _controller.SaveNow();
-            }
-
-            // BeginTabItem 已压入稳定的槽位 ID。仅设置区滚动，各槽独立保留位置和折叠状态。
-            var height = MathF.Max(ImGui.GetFrameHeight(), ImGui.GetContentRegionAvail().Y - ImGui.GetFrameHeightWithSpacing());
-            var visible = ImGui.BeginChild("##settings", new Vector2(0, height), false, ImGuiWindowFlags.None);
-            try
-            {
-                if (!visible) return;
-                var style = ImGui.GetStyle();
-                var room = ImGui.GetContentRegionAvail().X - style.IndentSpacing;
-                var labelSpace = ImGui.CalcTextSize("超出角度时转身概率").X + style.ItemInnerSpacing.X;
-                ImGui.PushItemWidth(MathF.Max(4 * ImGui.GetFontSize(), MathF.Min(room * .55f, room - labelSpace)));
-                try
-                {
-                    if (team) DrawSocial();
-                    else if (sub == null) DrawMainSettings();
-                    else sub.Draw();
-                    ImGui.Spacing();
-                }
-                finally { ImGui.PopItemWidth(); }
-            }
-            finally { ImGui.EndChild(); }
-        }
-        finally { ImGui.EndTabItem(); }
-    }
-
-    private void DrawMainSettings()
-    {
-        if (Header("基本信息", open: true)) { ImGui.Indent(); DrawMainBasicsBlock(); ImGui.Unindent(); }
-        if (Header("外观与召唤", open: true))     { ImGui.Indent(); DrawAppearanceBlock(); ImGui.Unindent(); }
-        if (Header("性格与台词", open: false))    { ImGui.Indent(); DrawLinesSection();    ImGui.Unindent(); }
-        if (Header("待机姿势", open: false))      { ImGui.Indent(); DrawIdleEmoteSection(); ImGui.Unindent(); }
-        if (Header("跟随与瞬移", open: true))     { ImGui.Indent(); DrawFollowBlock();     ImGui.Unindent(); }
-        if (Header("演员控制与 Slappy", open: true)) { ImGui.Indent(); DrawSlappyBlock(); ImGui.Unindent(); }
-        if (Header("绕障",       open: false))    { ImGui.Indent(); DrawAvoidanceBlock();  ImGui.Unindent(); }
-        if (Header("待机与视线", open: false)){ ImGui.Indent(); DrawIdleBlock();       ImGui.Unindent(); }
-        if (Header("口型与动画", open: false))    { ImGui.Indent(); DrawAnimationBlock(); ImGui.Unindent(); }
-        if (Header("语音与气泡", open: false))    { ImGui.Indent(); DrawVoiceBalloon();   ImGui.Unindent(); }
-        if (Header("动作", open: false))          { ImGui.Indent(); DrawActionSection();  ImGui.Unindent(); }
-        if (Header("高级与调试", open: false))    { ImGui.Indent(); DrawAdvancedBlock();   ImGui.Unindent(); }
-    }
-
-    private void DrawHeader()
-    {
-        var present = _controller.HasNpc;
-        var displayName = NpcNaming.EffectiveName(_config.NpcName, "主 NPC");
-        var warning = present && _controller.Motion?.CollisionFailed == true;
-        if (StatusCard(displayName, _controller.StatusText, present, true, warning))
-        {
-            if (present) _controller.Dismiss();
-            else _controller.Summon();
-        }
-    }
 
     private int _lastPersona = -1;
 
@@ -147,7 +60,7 @@ public sealed unsafe partial class ConfigWindow : Window
         var name = _config.NpcName;
         if (ImGui.InputText("显示名字##mainbasicname", ref name, 24))
             _config.NpcName = Edited(name);
-        Hint(Tips.Name);
+        Hint("留空时主 NPC 不显示名字。");
 
         var picked = PersonaPicker(_config.Persona, ref _lastPersona);
         if (picked >= 0) _controller.SetPersona(NpcPersonas.Names[picked]);
@@ -200,12 +113,18 @@ public sealed unsafe partial class ConfigWindow : Window
         if (ImGui.Checkbox("换区后自动召唤##autorespawn", ref autoRespawn))
             _config.AutoRespawnAfterZoneChange = Edited(autoRespawn);
         Hint(Tips.Respawn);
+    }
 
-        // v0.18.69.20：打开插件自动召唤
+    private void DrawStartup()
+    {
         var autoSummon = _config.AutoSummonOnLoad;
         if (ImGui.Checkbox("启动时自动召唤##autosummon", ref autoSummon))
             _config.AutoSummonOnLoad = Edited(autoSummon);
         Hint("启动插件后自动召唤主 NPC 和已启用的副 NPC。手动送走后，本次启动不再自动召唤。");
+        var delay = _config.AutoRespawnDelay;
+        if (ImGui.SliderFloat("自动召唤延迟##respawndelay", ref delay, 1f, 15f, "%.1f 秒"))
+            _config.AutoRespawnDelay = Edited(delay);
+        Hint("启动与换区共用。启动时主 NPC 至少等待 2 秒。");
     }
 
     /// <summary>
@@ -249,6 +168,7 @@ public sealed unsafe partial class ConfigWindow : Window
         if (ImGui.Checkbox("随机切换姿势##idlerandom", ref autoRandom))
             _config.IdleAutoRandom = Edited(autoRandom);
 
+        if (!_config.ShowAdvancedSettings) return;
         {
             var relax = Math.Clamp(_config.IdleRelaxSeconds, 0f, 120f);
             if (ImGui.SliderFloat("待机前等待##idlerelax", ref relax, 0f, 120f, "%.0f 秒"))
@@ -269,11 +189,7 @@ public sealed unsafe partial class ConfigWindow : Window
     }
 
     /// <summary>
-    /// v0.18.50 台词库面板：称谓变量 + 各类触发开关 + 现状显示 + 试说按钮。
-    ///
-    /// <para>⚠️ 天气 / 时段<b>全部读游戏内状态</b>（用户明确要求），
-    /// 所以这里显示的是 <see cref="Core.NpcEnvironment"/> 的读数，
-    /// 连同原始值一起显示 —— 万一分错类，一眼就能看出来。</para>
+    /// 角色台词的触发条件、节奏与试说。天气和时段来源在全局设置中调整。
     /// </summary>
     private void DrawLinesSection()
     {
@@ -286,14 +202,6 @@ public sealed unsafe partial class ConfigWindow : Window
         if (ImGui.Checkbox("台词防重复##avoidRepeat", ref avoidRepeat))
             _config.AvoidRepeatedLines = Edited(avoidRepeat);
         Hint(Tips.Repeat);
-
-        // ── 游戏内现状 ──
-        Note(Core.NpcEnvironment.Describe());
-        Hint("天气取自游戏。手动指定的小时优先。");
-
-        var err = Core.NpcEnvironment.LastError;
-        if (err.Length > 0)
-            Wrapped(Warning, "读数异常：" + err);
 
         // ── 各类触发开关 ──
         var weather = _config.WeatherLines;
@@ -329,6 +237,66 @@ public sealed unsafe partial class ConfigWindow : Window
         if (ImGui.Checkbox("副本特殊天气台词##wspecial", ref wSpecial)) _config.SpecialWeatherLines = Edited(wSpecial);
         Hint(Tips.SpecialWeather);
 
+        // ── v0.18.51 台词节奏 / 动作密度 ──
+        if (_config.ShowAdvancedSettings)
+        {
+            var cooldown = _config.LineCooldownSeconds;
+            if (ImGui.SliderFloat("台词最短间隔##linecd", ref cooldown, 0f, 60f, "%.0f 秒"))
+            {
+                _config.LineCooldownSeconds = Edited(cooldown);
+            }
+            Hint(Tips.Cooldown);
+
+            var cooldownMax = MathF.Max(_config.LineCooldownMaxSeconds, _config.LineCooldownSeconds);
+            if (ImGui.SliderFloat("台词最长间隔##linecdmax", ref cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds, "%.0f 秒"))
+            {
+                _config.LineCooldownMaxSeconds = Edited(Math.Clamp(cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds));
+            }
+
+            var closeDist = _config.CloseTouchDistance;
+            // v0.18.52：下限 0.5 → 0.05（用户要"几乎贴在一起"才算贴近），刻度也细到两位小数。
+            if (ImGui.SliderFloat("贴近触发距离##closedist", ref closeDist, 0.05f, 8f, "%.2f 米"))
+            {
+                _config.CloseTouchDistance = Edited(closeDist);
+            }
+            Hint(Tips.Close);
+
+            var gChance = _config.GestureChancePercent;
+            if (ImGui.SliderFloat("说话时做动作的概率##gchance", ref gChance, 0f, 100f, "%.0f%%"))
+            {
+                _config.GestureChancePercent = Edited(gChance);
+            }
+            Hint(Tips.Gesture);
+
+            var gGap = _config.GestureMinGapSeconds;
+            if (ImGui.SliderFloat("动作最短间隔##ggap", ref gGap, 0f, 30f, "%.0f 秒"))
+            {
+                _config.GestureMinGapSeconds = Edited(gGap);
+            }
+        }
+
+        // ── v0.18.53：说话时的嘴巴开合 + 对她做动作的回应 ──
+        var emoteReact = _config.EmoteReactions;
+        if (ImGui.Checkbox("回应表情动作##emotereact", ref emoteReact))
+        {
+            _config.EmoteReactions = Edited(emoteReact);
+        }
+        Hint(Tips.Emote);
+
+        if (DrawSamples(_controller.InteractionBrain != null) is { } topic)
+            _controller.TrySpeak(topic);
+    }
+
+    private void DrawTimeSource()
+    {
+        // ── 游戏内现状 ──
+        Note(Core.NpcEnvironment.Describe());
+        Hint("天气取自游戏。手动指定的小时优先。");
+
+        var err = Core.NpcEnvironment.LastError;
+        if (err.Length > 0)
+            Wrapped(Warning, "读数异常：" + err);
+
         // ── v0.18.51 时段来源 ──
         var src = _config.DayPhaseSource;
         if (ImGui.RadioButton("艾欧泽亚时间##srcgame", ref src, 0))
@@ -342,49 +310,6 @@ public sealed unsafe partial class ConfigWindow : Window
         }
         Hint("艾欧泽亚的 1 天相当于现实的 70 分钟。");
 
-        // ── v0.18.51 台词节奏 / 动作密度 ──
-        var cooldown = _config.LineCooldownSeconds;
-        if (ImGui.SliderFloat("台词最短间隔##linecd", ref cooldown, 0f, 60f, "%.0f 秒"))
-        {
-            _config.LineCooldownSeconds = Edited(cooldown);
-        }
-        Hint(Tips.Cooldown);
-
-        var cooldownMax = MathF.Max(_config.LineCooldownMaxSeconds, _config.LineCooldownSeconds);
-        if (ImGui.SliderFloat("台词最长间隔##linecdmax", ref cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds, "%.0f 秒"))
-        {
-            _config.LineCooldownMaxSeconds = Edited(Math.Clamp(cooldownMax, cooldown, Configuration.MaxLineIntervalSeconds));
-        }
-
-        var closeDist = _config.CloseTouchDistance;
-        // v0.18.52：下限 0.5 → 0.05（用户要"几乎贴在一起"才算贴近），刻度也细到两位小数。
-        if (ImGui.SliderFloat("贴近触发距离##closedist", ref closeDist, 0.05f, 8f, "%.2f 米"))
-        {
-            _config.CloseTouchDistance = Edited(closeDist);
-        }
-        Hint(Tips.Close);
-
-        var gChance = _config.GestureChancePercent;
-        if (ImGui.SliderFloat("说话时做动作的概率##gchance", ref gChance, 0f, 100f, "%.0f%%"))
-        {
-            _config.GestureChancePercent = Edited(gChance);
-        }
-        Hint(Tips.Gesture);
-
-        var gGap = _config.GestureMinGapSeconds;
-        if (ImGui.SliderFloat("动作最短间隔##ggap", ref gGap, 0f, 30f, "%.0f 秒"))
-        {
-            _config.GestureMinGapSeconds = Edited(gGap);
-        }
-
-        // ── v0.18.53：说话时的嘴巴开合 + 对她做动作的回应 ──
-        var emoteReact = _config.EmoteReactions;
-        if (ImGui.Checkbox("回应表情动作##emotereact", ref emoteReact))
-        {
-            _config.EmoteReactions = Edited(emoteReact);
-        }
-        Hint(Tips.Emote);
-
         // ── 小时校准（-1 = 自动）──
         var hourOv = _config.EorzeaHourOverride;
         if (ImGui.SliderInt("指定小时##hourov", ref hourOv, -1, 23))
@@ -393,9 +318,6 @@ public sealed unsafe partial class ConfigWindow : Window
             Core.NpcEnvironment.HourOverride = hourOv;
         }
         Hint("设为 -1 时自动判断时段，0 到 23 可固定小时。");
-
-        if (DrawSamples(_controller.InteractionBrain != null) is { } topic)
-            _controller.TrySpeak(topic);
     }
 
     private void DrawActionSection()
@@ -463,6 +385,45 @@ public sealed unsafe partial class ConfigWindow : Window
         Hint(avoidPlayer ? "跟随目标至少离你 0.9 米。前后、左右都为 0 时站在身后。" : "玩家避让已关闭。前后、左右都为 0 时，跟随目标在你脚下。");
     }
 
+    private static readonly (string Name, float Side, float Behind)[] FormationPresets =
+    [
+        ("左后 1", -.9f, 2.0f), ("左后 2", -1.8f, 3.0f),
+        ("右后 1",  .9f, 2.0f), ("右后 2",  1.8f, 3.0f),
+        ("左前 1", -.9f, -1.6f), ("左前 2", -1.8f, -2.6f),
+        ("右前 1",  .9f, -1.6f), ("右前 2",  1.8f, -2.6f),
+    ];
+
+    internal static string FormationName(float side, float behind)
+    {
+        foreach (var p in FormationPresets)
+            if (MathF.Abs(p.Side - side) < .01f && MathF.Abs(p.Behind - behind) < .01f)
+                return p.Name;
+        return "自定义站位";
+    }
+
+    internal static bool DrawFormationPreset(string id, ref float side, ref float behind)
+    {
+        var current = FormationName(side, behind);
+        var open = ImGui.BeginCombo($"站位预设##formation{id}", current);
+        Hint("1 靠近，2 稍远。性格会调整前后距离。可在全局设置开启高级参数以自定义站位。");
+        if (!open) return false;
+
+        var changed = false;
+        try
+        {
+            foreach (var preset in FormationPresets)
+            {
+                if (!ImGui.Selectable($"{preset.Name}##formation{id}{preset.Name}", current == preset.Name))
+                    continue;
+                side = preset.Side;
+                behind = preset.Behind;
+                changed = true;
+            }
+        }
+        finally { ImGui.EndCombo(); }
+        return changed;
+    }
+
     internal static bool DrawFollowHeight(string id, ref float height)
     {
         var changed = ImGui.SliderFloat($"跟随落差上限##followHeight{id}", ref height, 0f, Configuration.MaxFollowHeight, "%.1f 米");
@@ -526,11 +487,21 @@ public sealed unsafe partial class ConfigWindow : Window
             _config.MirrorPlayerJump = Edited(mirror);
         Hint(Tips.MirrorJump);
         var behind = _config.FollowBehind;
+        var side = _config.SideOffset;
+        if (DrawFormationPreset("main", ref side, ref behind))
+        {
+            _config.FollowBehind = Edited(behind);
+            _config.SideOffset = Edited(side);
+        }
+        if (!_config.ShowAdvancedSettings)
+        {
+            DrawFormation(_config);
+            return;
+        }
         if (ImGui.SliderFloat("身后距离##follow", ref behind, -6f, 6f, "%.2f 米"))
             _config.FollowBehind = Edited(behind);
         Hint(Tips.Behind);
 
-        var side = _config.SideOffset;
         if (ImGui.SliderFloat("侧向站位##side", ref side, -8f, 8f, "%.2f 米"))
             _config.SideOffset = Edited(side);
         Hint(Tips.Side);
@@ -737,6 +708,7 @@ public sealed unsafe partial class ConfigWindow : Window
             _config.AllowJump = Edited(jump);
         Hint(Tips.ObstacleJump);
 
+        if (!_config.ShowAdvancedSettings) return;
         var detourDur = _config.DetourDuration;
         if (ImGui.SliderFloat("检查直线路径##detourdur", ref detourDur, 0.3f, 3f, "%.1f 秒"))
         {
@@ -758,6 +730,23 @@ public sealed unsafe partial class ConfigWindow : Window
 
     // ── 分组 5：站定节奏与视线 ────────────────────────────────────
 
+    internal static bool DrawRoamInterval(ref int min, ref int max)
+    {
+        var custom = max > 0;
+        bool changed = ImGui.Checkbox("自定义游荡间隔时间", ref custom);
+        if (changed) (min, max) = custom ? (20, 40) : (0, 0);
+        if (custom)
+        {
+            changed |= ImGui.InputInt("游荡最短间隔（秒）", ref min, 1, 10);
+            min = Math.Clamp(min, 1, Configuration.MaxRoamInterval);
+            changed |= ImGui.InputInt("游荡最长间隔（秒）", ref max, 1, 10);
+            max = Math.Clamp(max, min, Configuration.MaxRoamInterval);
+            Note($"范围 1～{Configuration.MaxRoamInterval} 秒。每次游荡结束后随机取一次，两值相同则固定。首次仍按待机节奏，忙碌时顺延。");
+        }
+        else Note("沿用原有的待机等待和随机游荡概率。");
+        return changed;
+    }
+
     internal static void DrawRoamHint(float wait)
     {
         if (ImGui.IsItemHovered())
@@ -773,18 +762,24 @@ public sealed unsafe partial class ConfigWindow : Window
         if (ImGui.Checkbox("待机小动作##actions", ref actions))
             _config.IdleActions = Edited(actions);
 
-        var roamMax = _config.RoamRange;
-        if (ImGui.SliderFloat("游荡范围##roammax", ref roamMax, 1f, 20f, "%.1f 米"))
-            _config.RoamRange = Edited(roamMax);
-        DrawRoamHint(_config.LookAroundAfter);
+        if (_config.ShowAdvancedSettings)
+        {
+            var roamMax = _config.RoamRange;
+            if (ImGui.SliderFloat("游荡范围##roammax", ref roamMax, 1f, 20f, "%.1f 米"))
+                _config.RoamRange = Edited(roamMax);
+            DrawRoamHint(_config.LookAroundAfter);
+            int rMin = _config.RoamIntervalMin, rMax = _config.RoamIntervalMax;
+            if (DrawRoamInterval(ref rMin, ref rMax))
+                (_config.RoamIntervalMin, _config.RoamIntervalMax) = Edited((rMin, rMax));
 
-        var gMin = _config.IdleGestureMin;
-        if (ImGui.SliderFloat("小动作最短间隔##gmin", ref gMin, 1f, 60f, "%.0f 秒"))
-            _config.IdleGestureMin = Edited(MathF.Max(1f, gMin));
+            var gMin = _config.IdleGestureMin;
+            if (ImGui.SliderFloat("小动作最短间隔##gmin", ref gMin, 1f, 60f, "%.0f 秒"))
+                _config.IdleGestureMin = Edited(MathF.Max(1f, gMin));
 
-        var gMax = MathF.Max(gMin + 1f, _config.IdleGestureMax);
-        if (ImGui.SliderFloat("小动作最长间隔##gmax", ref gMax, MathF.Max(2f, gMin + 1f), 180f, "%.0f 秒"))
-            _config.IdleGestureMax = Edited(MathF.Max(_config.IdleGestureMin + 1f, gMax));
+            var gMax = MathF.Max(gMin + 1f, _config.IdleGestureMax);
+            if (ImGui.SliderFloat("小动作最长间隔##gmax", ref gMax, MathF.Max(2f, gMin + 1f), 180f, "%.0f 秒"))
+                _config.IdleGestureMax = Edited(MathF.Max(_config.IdleGestureMin + 1f, gMax));
+        }
 
         SubLabel("动作时机");
 
@@ -816,7 +811,7 @@ public sealed unsafe partial class ConfigWindow : Window
         Hint(Tips.Gaze);
 
         // v0.18.34：自然张望参数面板可调（「始终注视玩家」不勾选时生效）。
-        if (!alwaysGaze && !never)
+        if (_config.ShowAdvancedSettings && !alwaysGaze && !never)
         {
             var lookPct = _config.GazeLookPercent;
             if (ImGui.SliderFloat("注视概率##gazepct", ref lookPct, 0f, 100f, "%.0f%%"))
@@ -847,15 +842,18 @@ public sealed unsafe partial class ConfigWindow : Window
             _config.NeverGazeAtPlayer = Edited(never);
         Hint(Tips.Never);
 
-        var headLimit = _config.HeadTurnLimitDeg;
-        if (ImGui.SliderFloat("最大转头角度##headlimit", ref headLimit, 20f, 160f, "%.0f°"))
-            _config.HeadTurnLimitDeg = Edited(headLimit);
-        Hint(Tips.TurnLimit);
+        if (_config.ShowAdvancedSettings)
+        {
+            var headLimit = _config.HeadTurnLimitDeg;
+            if (ImGui.SliderFloat("最大转头角度##headlimit", ref headLimit, 20f, 160f, "%.0f°"))
+                _config.HeadTurnLimitDeg = Edited(headLimit);
+            Hint(Tips.TurnLimit);
 
-        var chance = _config.TurnChancePercent;
-        if (ImGui.SliderFloat("超出角度时转身概率##turnchance", ref chance, 0f, 100f, "%.0f%%"))
-            _config.TurnChancePercent = Edited(chance);
-        Hint(Tips.TurnChance);
+            var chance = _config.TurnChancePercent;
+            if (ImGui.SliderFloat("超出角度时转身概率##turnchance", ref chance, 0f, 100f, "%.0f%%"))
+                _config.TurnChancePercent = Edited(chance);
+            Hint(Tips.TurnChance);
+        }
 
         var react = _config.SceneReactions;
         if (ImGui.Checkbox("对战斗 / 生产有反应##react", ref react))
@@ -884,16 +882,6 @@ public sealed unsafe partial class ConfigWindow : Window
         if (ImGui.Checkbox("允许鼠标或 Tab 选中##targetable", ref targetable))
             _config.TargetableByPlayer = Edited(targetable);
 
-        var blockCombatTargeting = !_config.TargetableInCombat;
-        if (ImGui.Checkbox("战斗中无法选中 SNPC##targetablecombat", ref blockCombatTargeting))
-            _config.TargetableInCombat = Edited(!blockCombatTargeting);
-        Hint("进战时取消已选中的主、副 NPC，禁用鼠标、Tab 和手动选中。脱战后恢复各自设置。");
-
-        var clickFb = _config.TargetClickFallback;
-        if (ImGui.Checkbox("点击无反应时补选目标##clickfallback", ref clickFb))
-            _config.TargetClickFallback = Edited(clickFb);
-        Hint("点击 NPC 却没选中时再试一次。对所有 NPC 生效。");
-
         BesideIfFits("选中主 NPC");
         ImGui.BeginDisabled(_controller.CombatTargetingBlocked);
         if (ImGui.SmallButton("选中主 NPC##selectnow"))
@@ -905,6 +893,19 @@ public sealed unsafe partial class ConfigWindow : Window
             ImGui.TextWrapped("手动选中：" + _selectResult);
     }
 
+    private void DrawTargetOptions()
+    {
+        var blockCombatTargeting = !_config.TargetableInCombat;
+        if (ImGui.Checkbox("战斗中无法选中 SNPC##targetablecombat", ref blockCombatTargeting))
+            _config.TargetableInCombat = Edited(!blockCombatTargeting);
+        Hint("进战时取消已选中的主、副 NPC，禁用鼠标、Tab 和手动选中。脱战后恢复各自设置。");
+
+        var clickFb = _config.TargetClickFallback;
+        if (ImGui.Checkbox("点击无反应时补选目标##clickfallback", ref clickFb))
+            _config.TargetClickFallback = Edited(clickFb);
+        Hint("点击 NPC 却没选中时再试一次。对所有 NPC 生效。");
+    }
+
     private void DrawAnimationBlock()
     {
         var lipSync = _config.LipSyncEnabled;
@@ -914,6 +915,7 @@ public sealed unsafe partial class ConfigWindow : Window
         }
         Hint(Tips.Lips);
 
+        if (!_config.ShowAdvancedSettings) return;
         if (_config.LipSyncEnabled)
         {
             var flap = _config.LipFlapSeconds;
@@ -938,51 +940,54 @@ public sealed unsafe partial class ConfigWindow : Window
         if (ImGui.Checkbox("说话时发声##voiceon", ref voiceOn))
             _config.VoiceEnabled = Edited(voiceOn);
 
-        // ① 嗓音：决定"用哪种声音"
-        var preset = _config.VoicePresetId;
-        if (ImGui.SliderInt("嗓音##voicepreset", ref preset, 0, 24, preset == 0 ? "沿用外观来源" : "%d"))
-            _config.VoicePresetId = Edited(Math.Clamp(preset, 0, 255));
-        Hint(Tips.Voice);
-
-        var presetText = _config.VoicePresetId.ToString();
-        BesideIfFits("", extra: 4 * ImGui.GetFontSize());
-        ImGui.SetNextItemWidth(4 * ImGui.GetFontSize());
-        if (ImGui.InputText("##voicepresetnum", ref presetText, 4))
+        if (_config.ShowAdvancedSettings)
         {
-            if (int.TryParse(presetText, out var pp))
-                _config.VoicePresetId = Edited(Math.Clamp(pp, 0, 255));
+            // ① 嗓音：决定"用哪种声音"
+            var preset = _config.VoicePresetId;
+            if (ImGui.SliderInt("嗓音##voicepreset", ref preset, 0, 24, preset == 0 ? "沿用外观来源" : "%d"))
+                _config.VoicePresetId = Edited(Math.Clamp(preset, 0, 255));
+            Hint(Tips.Voice);
+
+            var presetText = _config.VoicePresetId.ToString();
+            BesideIfFits("", extra: 4 * ImGui.GetFontSize());
+            ImGui.SetNextItemWidth(4 * ImGui.GetFontSize());
+            if (ImGui.InputText("##voicepresetnum", ref presetText, 4))
+            {
+                if (int.TryParse(presetText, out var pp))
+                    _config.VoicePresetId = Edited(Math.Clamp(pp, 0, 255));
+            }
+            Hint("可直接输入 0 到 255 的嗓音编号。");
+
+            // ② 语音行号：决定"发哪一声"
+            var line = _config.VoiceLineId;
+            if (ImGui.SliderInt("声音编号##voiceline", ref line, 0, 40, line == 0 ? "不发声" : "%d"))
+                _config.VoiceLineId = Edited(Math.Clamp(line, 0, 9999));
+            Hint(Tips.VoiceLine);
+
+            BesideIfFits("试听");
+            if (ImGui.SmallButton("试听##voiceaudition"))
+            {
+                var addr = _controller.NpcAddress;
+                if (addr != nint.Zero)
+                    NpcVoice.Audition((Character*)addr, Math.Max(0, _config.VoiceLineId));
+            }
+            Hint(Tips.Preview);
+
+            var lineText = _config.VoiceLineId.ToString();
+            ImGui.SetNextItemWidth(5 * ImGui.GetFontSize());
+            if (ImGui.InputText("自定义编号##voicecustom", ref lineText, 6))
+            {
+                if (int.TryParse(lineText, out var parsed))
+                    _config.VoiceLineId = Edited(Math.Clamp(parsed, 0, 9999));
+            }
+            Hint("可直接输入 0 到 9999 的声音编号。");
+
+            if (!NpcVoice.LastPlayOk && _config.VoiceLineId != 0)
+                Wrapped(Warning, "语音播放失败。请检查 NPC 是否在场和声音编号。");
+
+            if (!string.IsNullOrEmpty(NpcVoice.LastError))
+                Wrapped(Warning, "接口报错：" + NpcVoice.LastError);
         }
-        Hint("可直接输入 0 到 255 的嗓音编号。");
-
-        // ② 语音行号：决定"发哪一声"
-        var line = _config.VoiceLineId;
-        if (ImGui.SliderInt("声音编号##voiceline", ref line, 0, 40, line == 0 ? "不发声" : "%d"))
-            _config.VoiceLineId = Edited(Math.Clamp(line, 0, 9999));
-        Hint(Tips.VoiceLine);
-
-        BesideIfFits("试听");
-        if (ImGui.SmallButton("试听##voiceaudition"))
-        {
-            var addr = _controller.NpcAddress;
-            if (addr != nint.Zero)
-                NpcVoice.Audition((Character*)addr, Math.Max(0, _config.VoiceLineId));
-        }
-        Hint(Tips.Preview);
-
-        var lineText = _config.VoiceLineId.ToString();
-        ImGui.SetNextItemWidth(5 * ImGui.GetFontSize());
-        if (ImGui.InputText("自定义编号##voicecustom", ref lineText, 6))
-        {
-            if (int.TryParse(lineText, out var parsed))
-                _config.VoiceLineId = Edited(Math.Clamp(parsed, 0, 9999));
-        }
-        Hint("可直接输入 0 到 9999 的声音编号。");
-
-        if (!NpcVoice.LastPlayOk && _config.VoiceLineId != 0)
-            Wrapped(Warning, "语音播放失败。请检查 NPC 是否在场和声音编号。");
-
-        if (!string.IsNullOrEmpty(NpcVoice.LastError))
-            Wrapped(Warning, "接口报错：" + NpcVoice.LastError);
 
         SubLabel("头顶气泡");
 
@@ -991,6 +996,7 @@ public sealed unsafe partial class ConfigWindow : Window
             _config.BalloonEnabled = Edited(balloonOn);
         Hint(Tips.Balloon);
 
+        if (!_config.ShowAdvancedSettings) return;
         var balloonSec = _config.BalloonSeconds;
         if (ImGui.SliderFloat("停留时长##balloonsec", ref balloonSec, 0.5f, 30f, "%.1f"))
             _config.BalloonSeconds = Edited(balloonSec);

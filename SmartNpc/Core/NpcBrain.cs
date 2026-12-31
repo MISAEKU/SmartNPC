@@ -50,7 +50,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
     public Persona CurrentPersona { get; set; } = Persona.元气;
 
     /// <summary>她的名字（显示在气泡与名牌上）。</summary>
-    public string Name { get; set; } = "";
+    public string Name { get; set; } = string.Empty;
 
     /// <summary>
     /// 玩家称谓（v0.18.50）。台词里写 <c>{{称谓}}</c>，出口替换成这个值。
@@ -192,6 +192,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
 
     public void Bind(NpcHandle handle)
     {
+        CancelInteraction();
         _npc          = handle;
         _nextIdleLine = 10f;
         _recentLines.Clear();
@@ -242,7 +243,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
     private bool TrySpeakLine(string line, bool force, string? weatherName, int hour, string? actionName, object? session = null,
         string? poolTemplate = null)
     {
-        if (string.IsNullOrWhiteSpace(line)) return false;
+        if (Leaving || string.IsNullOrWhiteSpace(line)) return false;
         if (session == null && !force && (QuietForSocial || !_dialogue.Evaluate(new(LineCooldownSeconds, LineCooldownMaxSeconds,
             false, "Automatic"), _elapsed).CanSpeak))
             return false;
@@ -256,6 +257,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         {
             PlayerSpoke = true;
             Praised = false;
+            InteractionTopic = null;
         }
         _speakingFor = 2.2f;
         IsSpeaking   = true;
@@ -286,7 +288,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         // 匹配上了还要再过"命中概率"与"最小间隔"两道闸，不会句句比划。
         //
         // ⚠️ v0.17.4 沿用：「移动中不做动作」开着且她正在走 → 只说话不比划（推迟到停下）。
-        if (session == null && !SuppressGestureAndChatter && !animator.ExternalTakeover && !animator.IsTurning)
+        if (session == null && !Resting && !SuppressGestureAndChatter && !animator.ExternalTakeover && !animator.IsTurning)
         {
             var gesture = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride, poolTemplate);
             if (gesture is not null)
@@ -457,6 +459,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
     /// <summary>重置情境记忆（重新召唤 / 换区时叫）。</summary>
     public void ResetScene()
     {
+        CancelInteraction();
         _lastReactedScene = Scene.平静;
         _wasTargeted = false;
     }
@@ -607,11 +610,52 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         if (_topicCooldowns.ContainsKey(key))
             return false;
 
-        if (!SpeakPool(key, pool, force: true, weatherName: NpcEnvironment.WeatherNoun,
-            hour: NpcEnvironment.EorzeaHour)) return false;
+        // 歇息由坐下起手和循环控制，避免同帧再播随机手势。
+        var suppress = SuppressGestureAndChatter;
+        try
+        {
+            if (topic == NpcLines.Ask.歇息) SuppressGestureAndChatter = true;
+            if (!SpeakPool(key, pool, force: true, weatherName: NpcEnvironment.WeatherNoun,
+                hour: NpcEnvironment.EorzeaHour)) return false;
+        }
+        finally { SuppressGestureAndChatter = suppress; }
+
+        if (topic == NpcLines.Ask.歇息) Resting = true;
+        if (topic == NpcLines.Ask.告别) _farewellLeft = MathF.Max(2.2f, HasSocialBalloon ? SocialSeconds : 0f) + .4f;
         Praised = topic == NpcLines.Ask.被夸奖;
+        InteractionTopic = NpcDirectLines.Topic(topic);
         _topicCooldowns[key] = cooldown;
         return true;
+    }
+
+    // 状态只属于本次召唤的 Brain，不跨槽位、重召或换区传递。
+    private float _farewellLeft;
+    internal bool Resting { get; private set; }
+    internal void EndRest() => Resting = false;
+    internal bool Leaving => _farewellLeft > 0f;
+
+    internal bool CanControl(NpcMotion motion)
+        => !animator.ExternalTakeover && !animator.Frozen && !motion.ExternallyMoved
+            && !motion.Actor.Selected && !motion.Actor.Anchored;
+
+    internal void CancelInteraction()
+    {
+        EndRest();
+        _farewellLeft = 0;
+        InteractionTopic = null;
+        Praised = PlayerSpoke = false;
+    }
+
+    internal bool FinishFarewell(float delta, NpcMotion motion)
+    {
+        if (!Leaving) return false;
+        if (!CanControl(motion))
+        {
+            CancelInteraction();
+            return false;
+        }
+        _farewellLeft -= delta;
+        return !Leaving;
     }
 
     internal void TrySpeak(TryTopic topic)

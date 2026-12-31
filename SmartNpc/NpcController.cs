@@ -7,6 +7,7 @@ using System.Numerics;
 using System.Text.Json;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin;
+using Dalamud.Game.Gui.NamePlate;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -248,7 +249,7 @@ public sealed unsafe class NpcController : IDisposable
         try { _penumbra = new Core.PenumbraBridge(pi, _log); }
         catch (Exception ex) { _log.Error(ex, "[SmartNpc] Penumbra 桥接初始化失败，分组功能不可用。"); }
 
-        // v0.18.69.22：副 NPC（随从）管理器 —— 最多 3 个槽位，各持一套与主 NPC
+        // v0.18.69.22：副 NPC（随从）管理器 —— 所有副槽位，各持一套与主 NPC
         // 同源的运行栈。由本控制器的每帧回调在**所有主 NPC 提前 return 之前**驱动。
         SubNpcs = new SubNpcManager(_log) { Slappy = _slappy };
         SubNpcs.Attach(objectTable, clientState, chat, data, config, condition, _glamourer);
@@ -316,14 +317,53 @@ public sealed unsafe class NpcController : IDisposable
     }
 
     // ── v0.18.45 显示名同步（目标信息栏/名牌）──
-    /// <summary>上一轮推送进 ApplySettings 的配置名 —— 用于侦测"玩家改了名"。</summary>
-    private string _seenConfigName = string.Empty;
+    internal Action? RequestNamePlateRedraw { get; set; }
+    private NpcHandle? _plateActor;
+    private string _plateName = string.Empty;
+    private bool _plateVisible, _platePending;
+    private float _plateDelay;
 
-    /// <summary>已经对哪个对象地址写过年 —— 换区重召唤（地址变了）要重写一次。</summary>
-    private nint _namedAddress;
+    private void SyncPrimaryName(NpcHandle handle, bool visible, float dt)
+    {
+        var wanted = NpcNaming.ObjectName(_config?.NpcName);
+        var found = NpcNaming.ReadName(handle.Address);
+        // 用户输入只要求名牌刷新。仅在同一实例已经同步的名字又被清除或替换时要求外观重绘。
+        bool repaired = found != wanted && handle == _plateActor && _plateName == wanted;
+        if (found != wanted)
+        {
+            if (repaired) NpcNaming.TraceRewrite(handle.Address, "补写", wanted, found);
+            NpcNaming.WriteName(handle.Address, wanted);
+        }
+        SyncNamePlate(handle, wanted, visible, repaired, dt);
+        if (repaired) OnNpcNameRepaired(handle.ObjectIndex);
+    }
 
-    /// <summary>首次加载配置的那次变更不落盘（内容就是刚读出来的，存了也白存）。</summary>
-    private bool _nameSyncPrimed;
+    // 仅从已核对过创建表的帧更新。角色不可见时等重绘完成，再请求刷新缓存。
+    private void SyncNamePlate(NpcHandle handle, string name, bool visible, bool repaired, float dt)
+    {
+        _platePending |= repaired || handle != _plateActor || name != _plateName || visible && !_plateVisible;
+        _plateActor = handle;
+        _plateName = name;
+        _plateVisible = visible;
+        _plateDelay = MathF.Max(0, _plateDelay - dt);
+        if (!visible || !_platePending || _plateDelay > 0 || RequestNamePlateRedraw == null) return;
+        _plateDelay = .25f; // 连续输入合并刷新，最后一次修改仍会送达。
+        _platePending = false;
+        try { RequestNamePlateRedraw(); }
+        catch (Exception ex) { _log?.Warning(ex, "[SmartNpc] 名牌刷新失败"); }
+    }
+
+    internal void UpdateNamePlate(INamePlateUpdateContext context, IReadOnlyList<INamePlateUpdateHandler> handlers)
+    {
+        // 本地角色可能共用无效实体 ID。只改地址和索引都匹配的那一块名牌。
+        if (!_plateVisible || _npc is not { IsAlive: true } actor || actor != _plateActor) return;
+        foreach (var plate in handlers)
+        {
+            if (plate.GameObject is not { } obj || obj.Address != actor.Address || obj.ObjectIndex != actor.ObjectIndex) continue;
+            if (plate.Name.TextValue != _plateName) plate.Name = _plateName;
+            break;
+        }
+    }
 
     // ── v0.18.69.27 名字重申（主 NPC）──
     //
@@ -520,7 +560,7 @@ public sealed unsafe class NpcController : IDisposable
         if (_npc is not { IsAlive: true } handle)
             return;
 
-        var wanted = Core.NpcNaming.EffectiveName(_config?.NpcName, handle.GameAssignedName);
+        var wanted = Core.NpcNaming.ObjectName(_config?.NpcName);
         var found  = Core.NpcNaming.ReadName(handle.Address);
         if (string.Equals(found, wanted, StringComparison.Ordinal))
             return;
@@ -586,7 +626,7 @@ public sealed unsafe class NpcController : IDisposable
             return;
         }
 
-        var wantedName = Core.NpcNaming.EffectiveName(_config?.NpcName, _npc?.GameAssignedName ?? string.Empty);
+        var wantedName = Core.NpcNaming.ObjectName(_config?.NpcName);
         var nameNow    = _npc is { } h2 ? Core.NpcNaming.ReadName(h2.Address) : string.Empty;
         var roleId     = ResolveRoleBindingCollection(wantedName);
         var wantId     = configCollection != Guid.Empty ? configCollection : roleId;
@@ -861,27 +901,7 @@ public sealed unsafe class NpcController : IDisposable
         // 而行为层是站在"跟随距离"之上的更高一层，得等下面这些都定好了再推。
         ApplyBehaviourSettings(config);
 
-        // ── v0.18.45 显示名（目标信息栏/名牌）实时同步 ──
-        // 配置名写进她 GameObject+0x30 的名字缓冲（64B NUL 结尾 UTF-8），
-        // 面板每帧从那里读 —— 写完立即生效。留空 = 显示游戏分配的默认名。
-        // 变更侦测：配置名变了、或对象地址换了（换区重召唤），才动手+落存档。
-        var configName = config.NpcName ?? string.Empty;
-        var nameChanged = _seenConfigName != configName;
-        _seenConfigName = configName;
-
-        if (_npc is { IsAlive: true }
-            && (nameChanged || _namedAddress != _npc.Address))
-        {
-            _namedAddress = _npc.Address;
-            var wanted = Core.NpcNaming.EffectiveName(configName, _npc.GameAssignedName);
-            Core.NpcNaming.WriteName(_npc.Address, wanted);
-
-            // 命名后存档同步：真改名的那次写盘一次（首次加载配置的那次不算）。
-            if (nameChanged && _nameSyncPrimed)
-                SaveConfig();
-        }
-
-        _nameSyncPrimed = true;
+        // 显示名由已校验对象的 UpdateActors 同步，输入与其余设置共用 QueueSave。
 
         // ── v0.18.69.22：副 NPC 设置转发（内部有变更侦测，每帧调也无害）──
         SubNpcs?.ApplySettings(config);
@@ -900,6 +920,7 @@ public sealed unsafe class NpcController : IDisposable
         _behaviour.VerticalArriveDistance = config.VerticalArriveDistance;
         _behaviour.SecondaryArriveDistance = config.SecondaryArriveDistance;
         _behaviour.ArriveDistance  = config.ArriveDistance;   // ⚠️ 之前读的是常量，配置项一直是死的
+        _behaviour.SetRoamInterval(config.RoamIntervalMin, config.RoamIntervalMax);
         _behaviour.RoamRange       = Math.Clamp(config.RoamRange, 1f, 30f);
         _behaviour.RoamMin         = Math.Clamp(config.RoamMin, .5f, _behaviour.RoamRange - .5f);
         // 待机小动作的频率（v0.14.0）：这两个是"她有多爱动"最直接的旋钮，
@@ -923,6 +944,20 @@ public sealed unsafe class NpcController : IDisposable
         // 她又开始走 → 动作又满足"她停着才插"的门槛 → 再插 → 再断，拉锯成抽搐。
         // 现在只有一条规则：**做动作时就是站着**，动作播完自然再走。
         _behaviour.GesturesWhileMoving = !config.BlockGesturesWhileMoving;
+    }
+
+    internal void SummonTeam()
+    {
+        if (!HasNpc) Summon();
+        SubNpcs?.SummonEnabled();
+    }
+
+    internal void DismissTeam()
+    {
+        Social.Stop();
+        _autoSummonArmed = false;
+        SubNpcs?.DismissAll();
+        Dismiss();
     }
 
     public void ToggleSummon()
@@ -1039,7 +1074,7 @@ public sealed unsafe class NpcController : IDisposable
         DumpActionNames();
 
         ApplySettings(_config!);
-        EnsureNpcName("设置后");   // v0.18.69.30：ApplySettings 的变更侦测可能跳过写名，这里兜底
+        EnsureNpcName("设置后");
         _animator.Bind(handle);
         _brain.Bind(handle);
 
@@ -1316,15 +1351,23 @@ public sealed unsafe class NpcController : IDisposable
     /// <summary>让她坐下歇一会儿。</summary>
     public void Rest() => Ask(Core.NpcLines.Ask.歇息);
 
-    /// <summary>跟她道别。</summary>
+    /// <summary>道别台词结束后送走此角色。</summary>
     public void Farewell() => Ask(Core.NpcLines.Ask.告别);
 
     private void Ask(Core.NpcLines.Ask topic)
     {
-        if (!HasNpc || _brain is null)
-            return;
+        if (_brain != null) AskAt(NpcAddress, _brain, topic);
+    }
 
-        _brain.OnAsk(topic);
+    // 菜单在上一帧创建。即使地址复用也不能把命令交给另一个召唤实例。
+    internal bool AskAt(nint address, NpcBrain expected, NpcLines.Ask topic)
+    {
+        var (brain, motion) = InteractionAt(address);
+        if (brain == null || brain != expected) return false;
+        if (topic is NpcLines.Ask.歇息 or NpcLines.Ask.告别 &&
+            (motion == null || !brain.CanControl(motion) ||
+             topic == NpcLines.Ask.歇息 && (motion.IsJumping || motion.Calling))) return false;
+        return brain.OnAsk(topic);
     }
 
     /// <summary>
@@ -1597,6 +1640,7 @@ public sealed unsafe class NpcController : IDisposable
             npcObjectPresent = guardObj is not null && (nint)guardObj == guardHandle.Address;
         }
 
+        if (!npcObjectPresent) _plateVisible = false;
         if (Diag is not null && _frames % 1800 == 0 && (_npc is null || npcObjectPresent))
             Diag.Write(BuildDiagnostics("周期心跳（每 1800 帧）"));
 
@@ -1629,21 +1673,8 @@ public sealed unsafe class NpcController : IDisposable
             if (VoiceTuning.PresetId > 0)
                 NpcVoice.ApplyPreset((Character*)npcHandle.Address, VoiceTuning.PresetId);
 
-            // ── v0.18.69.27/28 名字重申（每帧读回比对）──
-            // 名字缓冲会被清掉首字节（现场：go-dump 里 E7→00；点亮/换装时必发生，玩着也会偶发）。
-            // Penumbra 的「角色绑定」按对象名字匹配 collection —— 名字一空，她就回退到默认分组，
-            // mod 不生效，人工重新指定才会刷新。这里每帧比对，不一致立刻补写并让 Penumbra 重画。
-            // ⚠️ 只比名字、不碰别的字段：写错了也只是名字不对，绝不会影响她本人。
-            {
-                var wantedName = Core.NpcNaming.EffectiveName(_config?.NpcName, _npc.GameAssignedName);
-                var foundName  = Core.NpcNaming.ReadName(npcHandle.Address);
-                if (!string.Equals(foundName, wantedName, StringComparison.Ordinal))
-                {
-                    Core.NpcNaming.TraceRewrite(npcHandle.Address, "补写", wantedName, foundName);
-                    Core.NpcNaming.WriteName(npcHandle.Address, wantedName);
-                    OnNpcNameRepaired(npcHandle.ObjectIndex);
-                }
-            }
+            var nameDraw = npcGo->DrawObject;
+            SyncPrimaryName(npcHandle, nameDraw != null && nameDraw->IsVisible, _delta);
 
             // ── v0.18.69.28/29：Penumbra 分组核对（每秒，**始终运行**）──
             // 想要的分组：面板选的（config.PenumbraCollectionId）优先，没选就用 Penumbra 自己的
@@ -1714,7 +1745,7 @@ public sealed unsafe class NpcController : IDisposable
                 && _spawnDraw == null && _lastTerritory == zone && _motion != null && _animator != null && _brain != null)
                 Social.Observe(0, primary, _motion, _animator, _brain,
                     NpcMotion.ToNumerics(((GameObject*)primary.Address)->Position),
-                    !_config.JoinSocial || _settleTimer > 0 || _afk.Active || _invalidFrames > 0, _config.WeatherLines, _config.DayPhaseLines, _config.IdleActions, ((GameObject*)primary.Address)->Height);
+                    !_config.JoinSocial || _settleTimer > 0 || _afk.Automatic || _invalidFrames > 0, _config.WeatherLines, _config.DayPhaseLines, _config.IdleActions, ((GameObject*)primary.Address)->Height);
             var blocked = player0 == null || player0.Address == nint.Zero || player0.CurrentHp == 0
                 || _condition?[ConditionFlag.WatchingCutscene] == true
                 || _condition?[ConditionFlag.WatchingCutscene78] == true
@@ -1728,13 +1759,13 @@ public sealed unsafe class NpcController : IDisposable
         SubNpcs?.Tick(FrameDelta, mirrorJump, playerActive);
 
         // 主副均完成当帧对象校验后，只采样一次鼠标。仅有副 NPC 也能响应。
-        var clickList = stackalloc GameObject*[1 + Configuration.SubNpcSlotCount];
+        var clickList = stackalloc GameObject*[Configuration.ActorCount];
         var clickN = 0;
         if (npcObjectPresent && _npc is { IsAlive: true } main
             && IsTargetableByPlayer(_config?.TargetableByPlayer ?? true))
             clickList[clickN++] = (GameObject*)main.Address;
         if (SubNpcs != null)
-            clickN += SubNpcs.FillTargetableList(clickList + clickN, 1 + Configuration.SubNpcSlotCount - clickN);
+            clickN += SubNpcs.FillTargetableList(clickList + clickN, Configuration.ActorCount - clickN);
         NpcTargetable.TickClick(clickList, clickN);
 
         // ── 插件加载自动召唤（v0.18.69.20）──
@@ -1800,6 +1831,7 @@ public sealed unsafe class NpcController : IDisposable
         var rawObj = com is null ? null : com->GetObjectByIndex(_npc.ObjectIndex);
         if (rawObj is null || (nint)rawObj != _npc.Address)
         {
+            _brain?.CancelInteraction();
             _invalidFrames++;
             _animator?.FreezeFor(2);
 
@@ -1962,6 +1994,13 @@ public sealed unsafe class NpcController : IDisposable
             return;
         }
 
+        // 仅在本帧创建表、地址与区域均已验证后才允许自行送走。
+        if (_brain != null && _motion != null && _brain.FinishFarewell(FrameDelta, _motion))
+        {
+            Dismiss();
+            return;
+        }
+
         // 地址和换区检查通过后推进重建，移动暂停时也要能完成或超时。
         if (_appearance?.TickRebuild() is bool visibleHuman && LastDesign is { } design)
             LastDesign = design.Complete(visibleHuman, _chat, 0);
@@ -1982,13 +2021,13 @@ public sealed unsafe class NpcController : IDisposable
 
         if (_config != null && _motion != null && _behaviour != null && _animator != null && _brain != null)
         {
-            var wasResting = _afk.Active;
+            var wasResting = _afk.Automatic;
             _afk.Update(playerActive, FrameDelta, _config.AfkModeEnabled, _config.AfkTimeoutSeconds,
-                _motion, _behaviour, _brain, _animator);
+                _motion, _behaviour, _brain, _animator, playerDist);
             _brain.SuppressGestureAndChatter = _afk.Active || _motion.Calling
                 || _config.BlockGesturesWhileMoving && _playerGait.RawSpeed > .25f;
-            if (_afk.Active && !wasResting) EnterAfk();
-            else if (!_afk.Active && wasResting)
+            if (_afk.Automatic && !wasResting) EnterAfk();
+            else if (!_afk.Automatic && wasResting)
             {
                 _log.Information("[SmartNpc] 挂机结束。");
                 Diag?.Write(BuildDiagnostics("退出挂机模式"));

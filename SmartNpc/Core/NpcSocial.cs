@@ -3,10 +3,13 @@ using FFXIVClientStructs.FFXIV.Client.Game.Object;
 
 namespace SmartNpc.Core;
 
-/// <summary>在四个槽位开始移动前决策一次。只接受本帧经创建表校验的实例。</summary>
+/// <summary>在所有槽位开始移动前决策一次。只接受本帧经创建表校验的实例。</summary>
 internal sealed class NpcSocial
 {
-    private const int Count = 1 + Configuration.SubNpcSlotCount;
+    private const int Count = Configuration.ActorCount;
+    internal const float RestSeconds = 6f, StillSeconds = .5f;
+    internal const float MinSeparation = .5f, MaxSeparation = 8f, PlayerRange = 12f;
+    internal static readonly string DistanceHint = $"伙伴相距 {MinSeparation}～{MaxSeparation} 米，各距玩家不超过 {PlayerRange} 米，同层且视线通畅";
     private readonly record struct Participant(int Index, NpcHandle Npc, NpcMotion Motion, NpcAnimator Animator,
         NpcBrain Brain, Vector3 Position, float EyeHeight, bool Visible, bool Blocked, bool Weather, bool Phase, bool Gestures, NpcBrain.Persona Persona)
     {
@@ -14,14 +17,18 @@ internal sealed class NpcSocial
         internal bool CanParticipate => Visible && !Blocked && Npc.IsAlive && !Animator.Frozen && !Animator.ExternalTakeover
             && !Motion.Calling && !Motion.ExternallyMoved && !Motion.Actor.Selected && !Motion.Actor.Anchored
             && Brain.HasSocialBalloon;
-        internal bool Eligible => CanParticipate && !Npc.NeedsTeleport && Motion.AvailableForSocial
+        internal bool Eligible => CanParticipate && !Brain.Leaving && !Npc.NeedsTeleport && Motion.AvailableForSocial
             && (!Animator.IsBusy || Brain.OwnsSocialAction);
+        internal bool NearPlayer(Vector3 player) => Vector3.DistanceSquared(player, Position) <= PlayerRange * PlayerRange;
+        internal bool FacingPartner => Brain.Resting || Motion.FacingCompanion(Position);
+        internal bool Speaking => Brain.IsSpeaking || NpcBalloon.Active(Npc.Address);
     }
 
     private sealed record Request(SocialTopic Topic, float Deadline, NpcBrain?[] Present,
         int First = -1, int Second = -1, int Story = 0)
     {
         internal bool Preview => First >= 0;
+        internal bool SkipCooldown { get; init; }
         internal bool Includes(Participant p) => Present[p.Index] == p.Brain;
     }
 
@@ -32,6 +39,7 @@ internal sealed class NpcSocial
         internal readonly SocialTopic Topic = request.Topic;
         internal readonly int Story = story;
         internal readonly NpcSocialLines.Script Script = NpcSocialLines.Select(request.Topic, story, a.Persona, b.Persona);
+        internal bool SkipCooldown = request.SkipCooldown;
         internal int Length = 2;
         internal int Next;
         internal float Wait, Elapsed;
@@ -41,7 +49,7 @@ internal sealed class NpcSocial
     private readonly NpcBrain?[] _lastBrain = new NpcBrain?[Count];
     private readonly float[] _still = new float[Count], _lastChat = new float[Count], _nextPraise = new float[Count];
     private readonly Queue<int> _recent = new();
-    private readonly Queue<string>[] _said = [new(), new(), new(), new()];
+    private readonly Queue<string>[] _said = Enumerable.Range(0, Count).Select(_ => new Queue<string>()).ToArray();
     private Request? _pending;
     private Conversation? _active;
     private float _now, _quietUntil, _idle, _walking, _retry;
@@ -60,9 +68,12 @@ internal sealed class NpcSocial
         if (_active is { } c && (c.A.Index == slot || c.B.Index == slot)) return Status;
         if (!p.Brain.HasSocialBalloon) return "请先开启头顶气泡";
         if (p.Motion.Calling) return "正在响应呼唤";
-        if (!p.Eligible || p.Brain.IsSpeaking || p.Animator.IsTurning || _still[slot] < 2f)
-            return "等待空闲并站稳";
-        return "可以参与社交";
+        if (!p.NearPlayer(_lastPlayer)) return $"离玩家过远，请靠近到 {PlayerRange} 米内";
+        if (p.Speaking) return "等待说完当前台词";
+        if (p.Animator.IsTurning) return "正在转身";
+        if (!p.Eligible) return "等待移动、动作或接管结束";
+        if (_still[slot] < StillSeconds) return "正在站稳";
+        return p.Brain.Resting ? "歇息中，可坐着交谈" : "可以参与社交";
     }
 
     internal void Preview(int first, int second, SocialTopic topic, int story)
@@ -82,6 +93,19 @@ internal sealed class NpcSocial
     }
 
     internal void Stop() => _stop = true;
+
+    // 只清时间和本次停留的限制。保留当前的对话、气泡、站稳计时和防重复记录。
+    internal void ResetCooldowns()
+    {
+        _quietUntil = _retry = 0;
+        Array.Clear(_nextPraise);
+        _restUsed = false;
+        if (_active is { Preview: false } current)
+            current.SkipCooldown = true;
+        // 直答气泡还在显示时，伙伴接话尚未进入转身阶段。请求取消或被替换后，免冷却也随之失效。
+        else if (_pending is { Preview: false } waiting)
+            _pending = waiting with { SkipCooldown = true };
+    }
 
     internal void BeginFrame()
     {
@@ -126,7 +150,8 @@ internal sealed class NpcSocial
         _weather = weather;
         _zone = zone;
         var interruption = false;
-        Participant? praised = null;
+        Participant? praised = null, addressed = null;
+        SocialTopic? interaction = null;
         int available = 0, weatherCandidates = 0, phaseCandidates = 0;
         for (int i = 0; i < Count; i++)
         {
@@ -141,6 +166,12 @@ internal sealed class NpcSocial
             p.Brain.SocialPraiseEnabled = cfg.SocialEnabled && cfg.SocialPraise && !p.Blocked;
             if (p.Brain.PlayerSpoke) interruption = true;
             if (p.Brain.Praised && !p.Blocked && _now >= _nextPraise[i]) praised = p;
+            if (p.Brain.InteractionTopic is { } topic && !p.Blocked)
+            {
+                addressed = p;
+                interaction = topic;
+            }
+            p.Brain.InteractionTopic = null;
             p.Brain.PlayerSpoke = p.Brain.Praised = false;
             if (!cfg.SocialEnabled && !Busy) continue;
             if (p.CanParticipate)
@@ -149,7 +180,7 @@ internal sealed class NpcSocial
                 if (p.Phase) phaseCandidates++;
             }
             _still[i] = p.Visible && p.Motion.AvailableForSocial && !p.Blocked ? _still[i] + dt : 0f;
-            if (p.Eligible && _still[i] >= 2f) available++;
+            if (Ready(p, player)) available++;
         }
 
         if (_stop || changed || blocked || !cfg.SocialEnabled || zone == 0 || !float.IsFinite(player.LengthSquared()))
@@ -157,7 +188,7 @@ internal sealed class NpcSocial
             Finish(cfg, false, !changed);
             _pending = null;
             _idle = _walking = 0;
-            _restUsed = false;
+            _restUsed = _stop && !changed && cfg.SocialEnabled;
             _stopPoint = player;
             Status = _stop ? "已结束" : !cfg.SocialEnabled ? "已关闭" : "等待可交谈状态";
             _stop = false;
@@ -181,8 +212,6 @@ internal sealed class NpcSocial
             _walking = 0;
         }
 
-        // 安静期内达到停留阈值即略过本次，不能在倒计时结束时补说。
-        if (_idle >= 20f && (_now < _quietUntil || _active is { Preview: false })) _restUsed = true;
         bool redirect = interruption && _active is { Preview: false };
         if (interruption)
         {
@@ -196,6 +225,10 @@ internal sealed class NpcSocial
         }
 
         if (_pending is { } pending && (_now >= pending.Deadline || !StillPresent(pending)
+            || !pending.Preview && NpcSocialLines.IsInteraction(pending.Topic)
+                && _frame[pending.Second] is { } recipient
+                && (recipient.Motion.Calling || recipient.Motion.ExternallyMoved || recipient.Animator.ExternalTakeover
+                    || recipient.Animator.Frozen || recipient.Motion.Actor.Selected || recipient.Motion.Actor.Anchored)
             || !pending.Preview
             && (!Enabled(cfg, pending.Topic) || !StillApplies(pending.Topic))))
         {
@@ -209,26 +242,35 @@ internal sealed class NpcSocial
         {
             if (cfg.SocialPraise && praised is { } target && !moving)
                 _pending = new(SocialTopic.Praise, _now + 6f, [.. _lastBrain], Second: target.Index);
-            else if (!interruption && _pending?.Topic != SocialTopic.Praise
+            else if (cfg.SocialInteractions && addressed is { } listener && interaction is { } action
+                && !moving && listener.CanParticipate && _frame.Any(p => p is { } other && other.Index != listener.Index && other.CanParticipate))
+            {
+                // 等直答气泡和坐下起手结束。坐着的伙伴可以直接接话，无需等到起身。
+                var wait = MathF.Max(5f, listener.Brain.SocialSeconds) + 4f;
+                _pending = new(action, _now + wait, [.. _lastBrain], Second: listener.Index);
+            }
+            else if (!interruption && _pending is not { Second: >= 0 }
                 && weatherEvent is { } sky && Enabled(cfg, sky) && weatherCandidates >= 2)
                 _pending = new(sky, _now + 12f, [.. _lastBrain]);
-            else if (!interruption && _pending is null or { Topic: SocialTopic.Rest }
+            else if (!interruption && _pending == null
                 && phaseEvent is { } time && Enabled(cfg, time) && phaseCandidates >= 2)
                 _pending = new(time, _now + 12f, [.. _lastBrain]);
-            else if (!interruption && cfg.SocialRest && _idle >= 20f && !_restUsed && _pending == null && available >= 2)
-            {
-                _restUsed = true;
-                _pending = new(SocialTopic.Rest, _now + 24f, [.. _lastBrain]);
-            }
         }
 
         if (_pending == null)
         {
-            if (!moving && (_retry -= dt) <= 0)
+            if (!moving && !interruption && (_retry -= dt) <= 0)
             {
                 _retry = .5f;
-                Status = _now < _quietUntil ? $"安静期 · 还剩 {MathF.Ceiling(_quietUntil - _now)} 秒"
-                    : available < 2 ? "等待两名空闲且已开启气泡的伙伴" : "等待话题";
+                if (_now < _quietUntil) Status = $"安静期 · 还剩 {MathF.Ceiling(_quietUntil - _now)} 秒";
+                else if (available < 2) Status = "等待两位伙伴就绪，详见「参与伙伴」";
+                else if (!cfg.SocialRest || _restUsed) Status = "等待新话题";
+                else if (_idle < RestSeconds) Status = $"停留闲聊 · 还需停留 {MathF.Ceiling(RestSeconds - _idle)} 秒";
+                else
+                {
+                    // 停留是持续条件。只用当前帧选人，不占用试演入口，也不给重召的角色续播旧请求。
+                    Start(new(SocialTopic.Rest, _now, _lastBrain), player);
+                }
             }
             return;
         }
@@ -300,7 +342,8 @@ internal sealed class NpcSocial
         SocialTopic.Dawn => cfg.SocialDawn,
         SocialTopic.Night => cfg.SocialNight,
         SocialTopic.Praise => cfg.SocialPraise,
-        _ => cfg.SocialRest
+        SocialTopic.Rest => cfg.SocialRest,
+        _ => NpcSocialLines.IsInteraction(topic) && cfg.SocialInteractions
     };
 
     private void SilenceAutomatic()
@@ -309,20 +352,17 @@ internal sealed class NpcSocial
             if (actor is { } p) p.Brain.QuietForSocial = true;
     }
 
-    private bool Ready(Participant actor, Request request, Vector3 player)
-    {
-        if (!request.Includes(actor) || !actor.Eligible || _still[actor.Index] < 2f || actor.Brain.IsSpeaking
-            || actor.Animator.IsTurning || NpcBalloon.Active(actor.Npc.Address)
-            || Vector3.DistanceSquared(player, actor.Position) > 64f) return false;
-        return request.Preview || actor.Allows(request.Topic)
-            && (request.Topic == SocialTopic.Praise || actor.Brain.AutomaticReady);
-    }
+    // 自动开场使用全队间隔，不再叠加两人的单人台词冷却。仍等正在显示的气泡结束。
+    private bool Ready(Participant actor, Vector3 player)
+        => actor.Eligible && _still[actor.Index] >= StillSeconds && !actor.Speaking
+            && !actor.Animator.IsTurning && actor.NearPlayer(player);
 
     private static bool Together(Participant a, Participant b)
     {
         var offset = b.Position - a.Position;
         var horizontal = offset.X * offset.X + offset.Z * offset.Z;
-        return a.Npc.Address != b.Npc.Address && horizontal is >= .64f and <= 16f
+        return a.Npc.Address != b.Npc.Address && horizontal >= MinSeparation * MinSeparation
+            && horizontal <= MaxSeparation * MaxSeparation
             && MathF.Abs(offset.Y) <= 1.2f && a.Motion.CanSeeCompanion(
                 a.Position + Vector3.UnitY * a.EyeHeight, b.Position + Vector3.UnitY * b.EyeHeight);
     }
@@ -333,16 +373,18 @@ internal sealed class NpcSocial
         Participant first = default, second = default;
         int story = -1, length = 2;
         string? skipped = null;
-        Status = "等待两人站稳、说完话并开启气泡";
+        bool CanStart(Participant p) => request.Includes(p) && Ready(p, player)
+            && (request.Preview || p.Allows(request.Topic));
+        Status = "等待两位伙伴就绪，详见「参与伙伴」";
         foreach (var left in _frame)
         {
-            if (left is not { } a || !Ready(a, request, player)
+            if (left is not { } a || !CanStart(a)
                 || request.First >= 0 && a.Index != request.First) continue;
             foreach (var right in _frame)
             {
-                if (right is not { } b || a.Index == b.Index || !Ready(b, request, player)
+                if (right is not { } b || a.Index == b.Index || !CanStart(b)
                     || request.Second >= 0 && b.Index != request.Second) continue;
-                if (!Together(a, b)) { Status = "需要相距 0.8～4 米、同层且视线通畅"; continue; }
+                if (!Together(a, b)) { Status = DistanceHint; continue; }
                 var score = _lastChat[a.Index] + _lastChat[b.Index] + Random.Shared.NextSingle() * .01f;
                 if (Pair(a, b) == _lastPair) score += 2 * _now + 1;
                 if (score >= best) continue;
@@ -353,7 +395,7 @@ internal sealed class NpcSocial
                     skipped = "两句超过 20 秒，请缩短气泡时间";
                     continue;
                 }
-                var ending = duration + opening <= 20f && request.Topic != SocialTopic.Praise;
+                var ending = duration + opening <= 20f && request.Topic != SocialTopic.Praise && !NpcSocialLines.IsInteraction(request.Topic);
                 // 同一搭档换人开口后可能还有新台词。先确认这一方向可用，再计入轮换。
                 var candidate = PickStory(request, a, b, ending);
                 if (candidate < 0)
@@ -375,13 +417,15 @@ internal sealed class NpcSocial
         SilenceAutomatic();
         Look(first, second);
         Look(second, first);
-        Status = $"{first.Brain.Name} 与 {second.Brain.Name} · 正在转身";
+        var state = first.Brain.Resting && second.Brain.Resting ? "准备交谈" : "正在转身";
+        Status = $"{first.Brain.Name} 与 {second.Brain.Name} · {state}";
     }
 
     private int PickStory(Request request, Participant a, Participant b, bool ending)
     {
         var n = NpcSocialLines.Count(request.Topic);
-        if (request.Preview) return request.Story;
+        // 每个右键话题只有一篇剧本，由玩家重新触发。仍遵守全队开场间隔。
+        if (request.Preview || NpcSocialLines.IsInteraction(request.Topic)) return request.Story;
         var start = Random.Shared.Next(n);
         for (int i = 0; i < n; i++)
         {
@@ -400,6 +444,8 @@ internal sealed class NpcSocial
     private void Look(Participant self, Participant other)
     {
         self.Animator.InConversation = true;
+        // 坐着时保持原朝向。站立的伙伴仍然要转向对方。
+        if (self.Brain.Resting) return;
         var id = other.Npc.EntityId;
         // 任意第三个槽也可能共用相同 ID。无法确定对象时只依靠双方坐标转身。
         if (id == 0xE0000000) id = 0;
@@ -413,7 +459,7 @@ internal sealed class NpcSocial
     {
         current = _frame[original.Index].GetValueOrDefault();
         return current.Npc == original.Npc && current.Brain == original.Brain && current.Persona == original.Persona
-            && current.Eligible && Vector3.DistanceSquared(current.Position, player) <= 64f;
+            && current.Eligible && current.NearPlayer(player);
     }
 
     private void Advance(Configuration cfg, Conversation c, Vector3 player, float dt)
@@ -433,7 +479,7 @@ internal sealed class NpcSocial
         Look(b, a);
         if (c.Wait > 0 || a.Animator.IsBusy || b.Animator.IsBusy || a.Animator.IsTurning || b.Animator.IsTurning
             || NpcBalloon.Active(a.Npc.Address) || NpcBalloon.Active(b.Npc.Address)
-            || !a.Motion.FacingCompanion(a.Position) || !b.Motion.FacingCompanion(b.Position)) return;
+            || !a.FacingPartner || !b.FacingPartner) return;
         if (c.Next >= c.Length || c.Script.Line(c.Next) is not { } line)
         {
             Finish(cfg, true, true);
@@ -449,7 +495,11 @@ internal sealed class NpcSocial
         {
             if (c.Next == 0)
             {
-                if (c.Topic == SocialTopic.Praise) _nextPraise[b.Index] = _now + 60f;
+                if (!c.SkipCooldown)
+                {
+                    _restUsed = true; // 真正说出第一句才消耗本次停留的机会。
+                    if (c.Topic == SocialTopic.Praise) _nextPraise[b.Index] = _now + 60f;
+                }
                 _lastPair = Pair(a, b);
                 _lastChat[a.Index] = _lastChat[b.Index] = _now;
                 _recent.Enqueue(NpcSocialLines.Number(c.Topic, c.Story));
@@ -472,7 +522,7 @@ internal sealed class NpcSocial
         var spoken = !c.Preview && c.Next > 0;
         Release(c.A);
         Release(c.B);
-        if (spoken)
+        if (spoken && !c.SkipCooldown)
         {
             int min = Math.Clamp(cfg.SocialMinSeconds, 30, 1800);
             int max = Math.Clamp(cfg.SocialMaxSeconds, min, 1800);

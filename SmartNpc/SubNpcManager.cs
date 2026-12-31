@@ -92,7 +92,7 @@ public sealed unsafe class SubNpcManager
                 {
                     var settings = _config.SubNpcs[i];
                     social.Observe(i + 1, npc, rt.Motion, rt.Animator, rt.Brain, position,
-                        !settings.JoinSocial || rt.SettleTimer > 0 || rt.Afk.Active || rt.InvalidFrames > 0,
+                        !settings.JoinSocial || rt.SettleTimer > 0 || rt.Afk.Automatic || rt.InvalidFrames > 0,
                         settings.WeatherLines, settings.DayPhaseLines, settings.IdleActions ?? _config.IdleActions, obj->Height);
                 }
             }
@@ -213,7 +213,7 @@ public sealed unsafe class SubNpcManager
         rt.Animator.Bind(handle);
         rt.Brain.Bind(handle);
 
-        // 落点：玩家身后 FollowBehind、侧向 FollowSide（三槽错开），落地贴地 + 防穿墙。
+        // 落点：玩家身后 FollowBehind、侧向 FollowSide（按槽错开），落地贴地 + 防穿墙。
         var at  = player.Position;
         var cfg = _config;
         var yaw   = player.Rotation;
@@ -286,8 +286,16 @@ public sealed unsafe class SubNpcManager
         rt.Clear();
     }
 
+    internal void SummonEnabled()
+    {
+        if (_config == null) return;
+        for (var i = 0; i < _slots.Length && i < _config.SubNpcs.Count; ++i)
+            if (_config.SubNpcs[i].Enabled && !IsAlive(i)) Summon(i);
+    }
+
     public void DismissAll()
     {
+        _autoSummonArmed = true;
         for (var i = 0; i < _slots.Length; ++i)
             Dismiss(i);
     }
@@ -307,7 +315,7 @@ public sealed unsafe class SubNpcManager
         s.PlayerTitle       = main.PlayerTitle;
         s.IdleEmoteRowId    = main.IdleEmoteRowId;
         s.IdleEmoteName     = main.IdleEmoteName;
-        // FollowSide / FollowBehind 保留槽位自己的值 —— 三个副 NPC 都抄过去会叠在同一格。
+        // FollowSide / FollowBehind 保留槽位自己的值 —— 所有副 NPC 都抄过去会叠在同一格。
 
         // v0.18.69.23：台词开关 / 节奏 / 姿势 / 动作概率全部抄齐（功能对齐）。
         s.AutoChatter          = main.AutoChatter;
@@ -362,6 +370,7 @@ public sealed unsafe class SubNpcManager
         s.AvoidPlayer              = null;
         s.DetourDuration           = null;
         s.DetourCooldown           = null;
+        s.RoamIntervalMin = s.RoamIntervalMax = null;
         s.RoamRange                = null;
         s.RoamMin                  = null;
         s.BlockGesturesWhileMoving = null;
@@ -471,6 +480,8 @@ public sealed unsafe class SubNpcManager
             rt.Behaviour.ArriveDistance = settings.Follow.ArriveDistance;
             rt.Behaviour.VerticalArriveDistance = s.VerticalArriveDistance ?? _config.VerticalArriveDistance;
             rt.Behaviour.SecondaryArriveDistance = s.SecondaryArriveDistance ?? _config.SecondaryArriveDistance;
+            rt.Behaviour.SetRoamInterval(s.RoamIntervalMin ?? _config.RoamIntervalMin,
+                s.RoamIntervalMax ?? _config.RoamIntervalMax);
             rt.Behaviour.RoamRange      = Math.Clamp(s.RoamRange ?? _config.RoamRange, 1f, 30f);
             rt.Behaviour.RoamMin        = Math.Clamp(s.RoamMin ?? _config.RoamMin, 0.5f, rt.Behaviour.RoamRange - 0.5f);
             rt.Behaviour.FollowAgainDistance = Math.Clamp(s.FollowAgainDistance ?? _config.FollowAgainDistance, 1f, 30f);
@@ -633,7 +644,7 @@ public sealed unsafe class SubNpcManager
             return;
 
         rt.SeenName = s.Name;
-        var wanted = NpcNaming.EffectiveName(s.Name, handle.GameAssignedName);
+        var wanted = NpcNaming.ObjectName(s.Name, handle.GameAssignedName);
         NpcNaming.WriteName(handle.Address, wanted);
     }
 
@@ -740,6 +751,7 @@ public sealed unsafe class SubNpcManager
         var rawObj = com is null ? null : com->GetObjectByIndex(rt.Npc.ObjectIndex);
         if (rawObj is null || (nint)rawObj != rt.Npc.Address)
         {
+            rt.Brain?.CancelInteraction();
             rt.InvalidFrames++;
             rt.Animator?.FreezeFor(2);
 
@@ -771,6 +783,12 @@ public sealed unsafe class SubNpcManager
             rt.Motion?.Reset();
             rt.Animator?.Silence();
             rt.Afk.Reset(rt.Behaviour);
+            return;
+        }
+
+        if (rt.Brain != null && rt.Motion != null && rt.Brain.FinishFarewell(delta, rt.Motion))
+        {
+            Dismiss(slot);
             return;
         }
 
@@ -836,7 +854,7 @@ public sealed unsafe class SubNpcManager
         // —— 名字空着的窗口越短越好：每帧读回比对，不一致立刻补写并请 Penumbra 重画。
         rt.NameCheckTimer = 0f;
         {
-            var wantedName = NpcNaming.EffectiveName(setting.Name, handle.GameAssignedName);
+            var wantedName = NpcNaming.ObjectName(setting.Name, handle.GameAssignedName);
             var foundName  = NpcNaming.ReadName(handle.Address);
             if (!string.Equals(foundName, wantedName, StringComparison.Ordinal))
             {
@@ -855,7 +873,7 @@ public sealed unsafe class SubNpcManager
         var playerDist = new Vector3(toPlayer.X, 0f, toPlayer.Z).Length();
 
         rt.Afk.Update(playerActive, delta, setting.AfkModeEnabled ?? _config.AfkModeEnabled,
-            setting.AfkTimeoutSeconds ?? _config.AfkTimeoutSeconds, rt.Motion, rt.Behaviour, rt.Brain, rt.Animator);
+            setting.AfkTimeoutSeconds ?? _config.AfkTimeoutSeconds, rt.Motion, rt.Behaviour, rt.Brain, rt.Animator, playerDist);
         if (rt.Afk.Active || rt.Motion.Calling) mirrorJump = null;
 
         rt.Behaviour.TrackPlayerStillness(playerPos, delta);

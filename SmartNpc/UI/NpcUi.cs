@@ -4,7 +4,7 @@ using SmartNpc.Core;
 
 namespace SmartNpc.UI;
 
-/// <summary>四个槽位共用的窗口样式和布局。距离均以当前 ImGui 字体或控件间距为准。</summary>
+/// <summary>所有槽位共用的窗口样式和布局。距离均以当前 ImGui 字体或控件间距为准。</summary>
 internal static class NpcUi
 {
     internal static readonly Vector4 Jade = new(.48f, .91f, .82f, 1);
@@ -60,6 +60,64 @@ internal static class NpcUi
     {
         ImGui.PopStyleVar(5);
         ImGui.PopStyleColor(Palette.Length);
+    }
+
+    // 导航始终只占一行。字体放大或窗口变窄时整行切成下拉，避免单个标签被截断。
+    internal static bool FitsNavigation(float width, int count, float item, float gap)
+        => width >= count * item + (count - 1) * gap;
+
+    internal static int Navigation(string id, string[] labels, int selected, bool secondary = false)
+    {
+        var style = ImGui.GetStyle();
+        var em = ImGui.GetFontSize();
+        var width = ImGui.GetContentRegionAvail().X;
+        var gap = style.ItemSpacing.X;
+        float minimum = 0;
+        foreach (var label in labels) minimum = MathF.Max(minimum, ImGui.CalcTextSize(label).X);
+        minimum += 2 * style.FramePadding.X;
+        ImGui.PushID(id);
+        try
+        {
+            if (!FitsNavigation(width, labels.Length, minimum, gap))
+            {
+                ImGui.SetNextItemWidth(-1f);
+                if (ImGui.BeginCombo("##choose", labels[selected]))
+                {
+                    try
+                    {
+                        for (var i = 0; i < labels.Length; ++i)
+                            if (ImGui.Selectable(labels[i], selected == i))
+                                selected = i;
+                    }
+                    finally { ImGui.EndCombo(); }
+                }
+                return selected;
+            }
+
+            var cell = MathF.Floor((width - gap * (labels.Length - 1)) / labels.Length);
+            for (var i = 0; i < labels.Length; ++i)
+            {
+                if (i != 0) ImGui.SameLine();
+                var active = i == selected;
+                var color = secondary ? Gold : Jade;
+                ImGui.PushStyleColor(ImGuiCol.Button, active ? (secondary ? new Vector4(.30f, .25f, .19f, 1) : Selected)
+                    : new Vector4(.115f, .175f, .23f, 1));
+                ImGui.PushStyleColor(ImGuiCol.Text, active ? color : Muted);
+                try
+                {
+                    if (ImGui.Button(labels[i], new Vector2(cell, secondary ? 1.60f * em : 1.85f * em))) selected = i;
+                    var min = ImGui.GetItemRectMin();
+                    var max = ImGui.GetItemRectMax();
+                    var draw = ImGui.GetWindowDrawList();
+                    if (active)
+                        draw.AddRectFilled(new(min.X + .36f * em, max.Y - .11f * em),
+                            new(max.X - .36f * em, max.Y), ImGui.GetColorU32(color));
+                }
+                finally { ImGui.PopStyleColor(2); }
+            }
+            return selected;
+        }
+        finally { ImGui.PopID(); }
     }
 
     internal static bool Header(string title, bool open)
@@ -158,6 +216,12 @@ internal static class NpcUi
             return false;
         }
 
+        if (animator.ManualSit)
+        {
+            Note("正在坐下休息，起身后可播放动作。");
+            return false;
+        }
+
         ImGui.TextWrapped(animator.IsBusy ? $"正在播放 {animator.CurrentAction}"
             : animator.IsWalking ? "正在走路" : "待机");
         return true;
@@ -251,7 +315,7 @@ internal static class NpcUi
         internal const string Follow = "沿你走过的路线跟随。原地转向时队形不变。";
         internal const string Behind = "负数在前，正数在后。";
         internal const string Side = "负数在左，正数在右。";
-        internal const string CatchUp = "站定后可走近 NPC。拉开距离或横移离开时重新跟随，数值越小，跟得越快。";
+        internal const string CatchUp = "站定后可走近 NPC。拉开距离或横移离开时重新跟随，数值越小，跟得越快。右键歇息后，水平距离超过设定值才会起身。若坐下时已经超出，还需再走远一点。";
         internal const string Strength = "数值越大，越快回到跟随位置。";
         internal const string Speed = "调整追赶和定点移动的速度。跟上后与你同速。";
         internal const string Run = "NPC 会根据跟随距离调整走跑切换时机。";
@@ -339,17 +403,21 @@ internal static class NpcUi
         return picked;
     }
 
-    // 名字与状态共享左栏，按真实文字高度扩展，右栏只保留一个召唤/送走动作。
-    internal static bool StatusCard(string name, string status, bool present, bool canSummon, bool warning)
+    internal enum CardAction { None, Edit, Toggle }
+
+    // 名字与状态共享左栏。总览额外提供进入该槽设置的快捷入口。
+    internal static CardAction StatusCard(string name, string status, bool present, bool ready, bool warning,
+        bool overview, bool enabled)
     {
         var em = ImGui.GetFontSize();
         var origin = ImGui.GetCursorScreenPos();
         var width = ImGui.GetContentRegionAvail().X;
         var accent = warning ? Warning : present ? Jade : Gold;
         var inset = .62f * em;
-        var iconWidth = width >= 18 * em ? 2.35f * em : 0;
-        var buttonWidth = 4.8f * em;
-        var textWidth = MathF.Max(em, width - iconWidth - buttonWidth - inset * 3);
+        var iconWidth = width >= (overview ? 22 : 18) * em ? 2.35f * em : 0;
+        var buttonWidth = (overview ? 3.8f : 4.8f) * em;
+        var actionsWidth = overview ? 2 * buttonWidth + ImGui.GetStyle().ItemSpacing.X : buttonWidth;
+        var textWidth = MathF.Max(em, width - iconWidth - actionsWidth - inset * 3);
         var nameHeight = ImGui.CalcTextSize(name, false, textWidth).Y;
         var statusHeight = ImGui.CalcTextSize(status, false, textWidth).Y;
         var height = nameHeight + statusHeight + ImGui.GetStyle().ItemSpacing.Y + 2 * inset;
@@ -382,10 +450,21 @@ internal static class NpcUi
             }
             finally { ImGui.PopTextWrapPos(); }
 
-            ImGui.SetCursorScreenPos(origin + new Vector2(width - inset - buttonWidth, (height - buttonHeight) / 2));
+            var anchor = origin + new Vector2(width - inset - actionsWidth, (height - buttonHeight) / 2);
+            var size = new Vector2(buttonWidth, buttonHeight);
+            ImGui.SetCursorScreenPos(anchor);
+            if (overview)
+            {
+                if (ImGui.Button("设置", size)) return CardAction.Edit;
+                ImGui.SetCursorScreenPos(anchor + new Vector2(actionsWidth - buttonWidth, 0));
+            }
             ImGui.PushStyleColor(ImGuiCol.Button, present ? new Vector4(.38f, .27f, .26f, 1) : Selected);
-            ImGui.BeginDisabled(!present && !canSummon);
-            try { return ImGui.Button(present ? "送走###summon" : "召唤###summon", new Vector2(buttonWidth, buttonHeight)); }
+            ImGui.BeginDisabled(!ready);
+            try
+            {
+                var label = present ? "送走" : enabled ? "召唤" : "启用";
+                return ImGui.Button(label + "###summon", size) ? CardAction.Toggle : CardAction.None;
+            }
             finally
             {
                 ImGui.EndDisabled();

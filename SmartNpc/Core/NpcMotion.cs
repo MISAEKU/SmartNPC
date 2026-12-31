@@ -401,7 +401,7 @@ public sealed unsafe partial class NpcMotion
 
     internal void SetPause(bool settling, bool waiting, bool speaking, bool busy, bool afk = false)
     {
-        _pauseReason = afk ? "挂机中" : settling ? "召唤就位中" : waiting ? "等待动画加载"
+        _pauseReason = afk ? "坐下休息中" : settling ? "召唤就位中" : waiting ? "等待动画加载"
             : busy ? "播放动作中" : speaking && !ObstaclePending && PlayerSpeed < .3f ? "说话中" : null;
         Paused = _pauseReason != null;
     }

@@ -1,6 +1,6 @@
 namespace SmartNpc.Core;
 
-/// <summary>四槽共享一次离地检测。只在离地上升的首帧返回速度，错过不补跳。</summary>
+/// <summary>全队共享一次离地检测。只在离地上升的首帧返回速度，错过不补跳。</summary>
 internal sealed class PlayerJumpDetector
 {
     private uint _territory;
