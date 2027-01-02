@@ -230,7 +230,28 @@ public sealed unsafe partial class NpcMotion
 
     private readonly GaitLatch _gait = new();
     public bool ExternalControlEnabled { get; set; } = true;
-    public bool FollowEnabled { get; set; } = true;
+    // 临时等待只遮住跟随开关。重新应用配置时保留等待，解除后使用最新的槽位设置。
+    internal bool FollowConfigured { get; private set; } = true;
+    public bool FollowEnabled { get => FollowConfigured && !WaitingHere; set => FollowConfigured = value; }
+    internal bool WaitingHere { get; private set; }
+
+    internal void SetWaitingHere(bool wait)
+    {
+        if (WaitingHere == wait) return;
+        WaitingHere = wait;
+        // 丢弃呼唤、绕行与脱困请求，恢复时从现站位重新规划。外部控制权仍由 Advance 检查。
+        CancelCall();
+        Halt(false);
+        CancelRecovery();
+        ResetObstruction();
+        _planner.Reset();
+        _detour.Reset();
+        _guide.Reset();
+        _secondarySeconds = 0;
+        _watchdogTime = _wallRetry = _formationRefresh = 0;
+        _crossingGap = _settlingFeet = _hasHeading = false;
+    }
+
     internal bool CanRoam => FollowEnabled && !ExternallyMoved && !Actor.Selected && !Actor.Anchored;
     internal bool CanStopFollowing => CanRoam && !IsJumping && !_crossingGap && !_settlingFeet;
     private const double SecondaryDelay = 3;
@@ -408,6 +429,7 @@ public sealed unsafe partial class NpcMotion
 
     internal string MovementStatus => ExternallyMoved ? $"外部接管 · {ExternalControlReason}"
         : Actor.Selected ? "本地演员控制"
+        : WaitingHere ? "原地等待中"
         : _call is { } order ? order.Hold > 0 ? "呼唤已到达" : $"呼唤中 · {_navigation}"
         : Socializing ? "伙伴交谈中"
         : !FollowEnabled ? "跟随已关闭"
@@ -526,6 +548,7 @@ public sealed unsafe partial class NpcMotion
     public void Reset()
     {
         LookAtCompanion(null);
+        WaitingHere = false;
         _call = null;
         _plannedSpeed = CurrentSpeed = 0f;
         _horizontalVelocity = Vector3.Zero;
@@ -758,6 +781,8 @@ public sealed unsafe partial class NpcMotion
 
         var dt = MathF.Min(0.1f, delta);
         _recoverTime = MathF.Max(0, _recoverTime - dt);
+        // 社交转身会提前返回，不能把上一帧的瞬移标记留给台词层。
+        if (WaitingHere) npc.NeedsTeleport = false;
         if (!Calling && !animator.Frozen && mirrorJump.HasValue && TriggerMirrorJump(mirrorJump.Value))
             _mirrorFloor = current.Y;
         try

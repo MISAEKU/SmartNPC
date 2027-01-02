@@ -51,6 +51,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IPluginLog Log            { get; private set; } = null!;
     [PluginService] internal static IFramework Framework            { get; private set; } = null!;
     [PluginService] internal static IObjectTable ObjectTable          { get; private set; } = null!;
+    [PluginService] internal static IPlayerState PlayerState { get; private set; } = null!;
     [PluginService] internal static IClientState ClientState          { get; private set; } = null!;
     [PluginService] internal static IChatGui Chat              { get; private set; } = null!;
     [PluginService] internal static IDataManager Data          { get; private set; } = null!;
@@ -207,11 +208,15 @@ public sealed class Plugin : IDalamudPlugin
     private static MenuItem[] BuildNpcSubmenu(NpcController ctl, nint address)
     {
         MenuItem panel = new() { Name = "打开面板", OnClicked = _ => ctl.OpenPanel() };
-        if (ctl.InteractionAt(address).Brain is not { } brain) return [panel];
+        var (brain, motion) = ctl.InteractionAt(address);
+        if (brain == null || motion == null) return [panel];
+        var waiting = motion.WaitingHere;
+        var followConfigured = motion.FollowConfigured;
         var pronoun = brain.CurrentPersona.Pronoun();
         MenuItem Item(string name, NpcLines.Ask topic) => new()
         {
             Name = name,
+            IsEnabled = topic != NpcLines.Ask.歇息 || !waiting,
             OnClicked = _ =>
             {
                 ctl.AskAt(address, brain, topic);
@@ -225,8 +230,21 @@ public sealed class Plugin : IDalamudPlugin
             Item($"让{pronoun}歇一会儿", NpcLines.Ask.歇息), Item("道别并送走", NpcLines.Ask.告别),
             new MenuItem
             {
+                Name = !waiting ? "在这儿等我" : followConfigured ? "恢复跟随" : "结束等待（跟随已关）",
+                IsEnabled = brain.CanChangeWait(motion, !waiting),
+                OnClicked = _ =>
+                {
+                    // 固定命令方向，旧菜单连点不能反向切换。同地址重召也不能沿用旧菜单。
+                    var current = ctl.InteractionAt(address);
+                    if (current.Brain == brain && current.Motion == motion
+                        && (!waiting || followConfigured == motion.FollowConfigured))
+                        brain.ChangeWait(motion, !waiting);
+                },
+            },
+            new MenuItem
+            {
                 Name = brain.Resting ? "歇息中，走远后起身" : "呼唤",
-                IsEnabled = !brain.Resting && !brain.Leaving,
+                IsEnabled = !waiting && !brain.Resting && !brain.Leaving,
                 OnClicked = _ =>
                 {
                     var current = ctl.InteractionAt(address);

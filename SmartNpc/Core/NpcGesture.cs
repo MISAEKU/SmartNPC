@@ -282,7 +282,7 @@ public static class NpcGesture
         "指向", "指", "张望", "手抚胸", "飞吻", "表达爱意", "比心", "抚摸",
         "激励", "加油", "称赞", "拍手", "干劲十足", "振作精神", "撒娇",
         "表情：微笑", "表情：幸福", "表情：担心", "表情：困惑", "表情：沉思",
-        "表情：苦笑", "表情：悲伤", "表情：吃惊",
+        "表情：苦笑", "表情：悲伤", "表情：吃惊", "表情：柔和", "表情：闭目", "表情：自信",
         "微笑", "轻笑", "高兴", "不满", "愠怒", "愤怒",
         "耸肩", "思考", "托眼镜", "害怕", "抱头", "搓手", "好冷",
     ];
@@ -344,25 +344,43 @@ public static class NpcGesture
 
     internal static string? Decide(NpcBrain.Persona persona, string line, float? chanceOverride, string? poolTemplate)
     {
-        if (string.IsNullOrWhiteSpace(line))
-            return null;
-
-        // 男性语料按原模板指定动作，未标动作的句子（含职业台词）保持静默。
-        // 自定义发言、双人故事和原女性语料继续按实际显示的文字匹配。
-        var action = poolTemplate != null && persona.IsMale()
-            ? MatchCandidates(NpcLines.GesturesFor(persona, poolTemplate))
-            : Match(line);
-        if (action is null)
-            return null;
-
-        if (_sinceLastGesture < MinGapSeconds)
-            return null;
-
-        if (Rng.Next(100) >= (int)Math.Clamp(chanceOverride ?? ChancePercent, 0f, 100f))
-            return null;
-
+        // 保留原 Decide 调用约定。插件内部由 TryPlay 在动画层接受后才占用共享间隔。
+        var action = MatchLine(persona, line, poolTemplate);
+        if (action == null || !CanStart(chanceOverride)) return null;
         _sinceLastGesture = 0f;
         return action;
+    }
+
+    private static bool CanStart(float? chanceOverride)
+        => _sinceLastGesture >= MinGapSeconds &&
+           Rng.Next(100) < (int)Math.Clamp(chanceOverride ?? ChancePercent, 0f, 100f);
+
+    private static string? MatchLine(NpcBrain.Persona persona, string line, string? poolTemplate)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return null;
+        // 男性旧语料只读模板标注，其他旧台词仍用实际展示文本。
+        return poolTemplate != null && persona.IsMale()
+            ? MatchCandidates(NpcLines.GesturesFor(persona, poolTemplate))
+            : Match(line);
+    }
+
+    internal static bool TryPlay(NpcAnimator animator, NpcBrain.Persona persona, string line,
+        float? chanceOverride, string? poolTemplate = null, NpcMoodReplies.Reply? reply = null)
+    {
+        if (reply?.Actions is { } candidates)
+        {
+            // 明确静默或全都不可用时，不再拿文字猜动作。
+            if (animator.ResolveMoodReply(candidates) is not { } action
+                || !CanStart(chanceOverride) || !animator.PlayMoodReply(action)) return false;
+        }
+        else
+        {
+            // 单句撤回标注时，只检查原句。回忆前缀始终不参与动作判定。
+            var name = MatchLine(persona, reply?.Text ?? line, poolTemplate);
+            if (name == null || !CanStart(chanceOverride) || !animator.Play(name, DurationFor(name))) return false;
+        }
+        _sinceLastGesture = 0f;
+        return true;
     }
 
     /// <summary>只做"台词 → 动作名"的推导，<b>不过那两道闸</b>（生成对照表 / 诊断用）。</summary>

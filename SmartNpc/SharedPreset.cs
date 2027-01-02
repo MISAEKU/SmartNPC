@@ -27,8 +27,8 @@ internal static class SharedPreset
         """;
 
     private static readonly PropertyInfo[] Main = Fields<Configuration>(Common + " " + """
-        SocialEnabled SocialRain SocialAfterRain SocialSnow SocialSunny SocialDusk SocialDawn SocialNight
-        SocialRest SocialInteractions SocialPraise SocialGestures SocialMinSeconds SocialMaxSeconds DayPhaseSource
+        ShortTermMoodEnabled SocialEnabled SocialRain SocialAfterRain SocialSnow SocialSunny SocialDusk SocialDawn SocialNight
+        SocialRest SocialInteractions MoodInteractionChancePercent SocialPraise SocialGestures SocialMinSeconds SocialMaxSeconds DayPhaseSource
         SideOffset WalkSpeed RunSpeed Acceleration Deceleration TurnRate BehaviourEnabled StrayDistance
         TargetableInCombat TargetClickFallback LookAroundAfter ChatTriggerIdle GestureMinGapSeconds
         SeparationRadius SeparationStrength StuckTime DetourLength HideWhileRiding

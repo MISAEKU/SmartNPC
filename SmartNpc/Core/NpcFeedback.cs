@@ -12,6 +12,7 @@ internal static class NpcFeedback
         if (loading) return "正在加载模型…";
         if (motion?.ExternallyMoved == true) return "外部接管中";
         if (motion?.Actor.Selected == true) return "已固定站位";
+        if (motion?.WaitingHere == true) return "原地等待中";
         return motion?.CollisionFailed == true ? "无法检测地面或障碍，已暂停移动" : "在场";
     }
 

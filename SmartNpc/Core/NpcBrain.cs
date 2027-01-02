@@ -17,8 +17,13 @@ namespace SmartNpc.Core;
 /// 阶段二（预留）：接入 LLM，把「当前情境 + 人格设定」喂进去生成台词。
 /// 接口已经留好——只要替换 <see cref="NextLine"/> 的实现，对话层不用动。
 /// </summary>
-public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator)
+public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator, NpcMoodState? mood = null)
 {
+    /// <summary>当前角色的短期情绪状态。它不进入配置或分享包。</summary>
+    public NpcMoodState Mood { get; } = mood ?? new NpcMoodState();
+
+    internal Random LineRandom { get; init; } = Random.Shared;
+
     /// <summary>
     /// 人格档位。
     ///
@@ -241,7 +246,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         => TrySpeakLine(line, force, weatherName, hour, actionName);
 
     private bool TrySpeakLine(string line, bool force, string? weatherName, int hour, string? actionName, object? session = null,
-        string? poolTemplate = null)
+        string? poolTemplate = null, NpcMoodReplies.Reply? reply = null)
     {
         if (Leaving || string.IsNullOrWhiteSpace(line)) return false;
         if (session == null && !force && (QuietForSocial || !_dialogue.Evaluate(new(LineCooldownSeconds, LineCooldownMaxSeconds,
@@ -258,6 +263,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
             PlayerSpoke = true;
             Praised = false;
             InteractionTopic = null;
+            InteractionMoodId = reply?.Id ?? 0;
         }
         _speakingFor = 2.2f;
         IsSpeaking   = true;
@@ -276,29 +282,20 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         if ((VoiceEnabledOverride ?? VoiceTuning.Enabled) && _npc is { } voiceNpc && voiceNpc.Address != nint.Zero)
             NpcVoice.TryPlay((Character*)voiceNpc.Address, VoiceLineIdOverride ?? VoiceTuning.LineId, VoiceTuning.MinInterval);
 
-        // 说话时配一个肢体语言，让台词不悬着。
-        //
-        // ⚠️⚠️ v0.18.51 重写：**不再每句话都配动作**。
-        // 旧版这里无条件 PlayIdleGesture(人格) —— 从人格关键字池里**随机**挑一个动作，
-        // 于是安静打招呼会连摇两次头、弱气会做「用触控板记录」（自拍动作），
-        // 用户点名说"许多对应都十分怪异"。
-        //
-        // 现在走 NpcGesture：按**台词的含义**挑最贴切的动作；
-        // 匹配不上（大多数台词）就**只说话、不做动作**；
-        // 匹配上了还要再过"命中概率"与"最小间隔"两道闸，不会句句比划。
-        //
-        // ⚠️ v0.17.4 沿用：「移动中不做动作」开着且她正在走 → 只说话不比划（推迟到停下）。
-        if (session == null && !Resting && !SuppressGestureAndChatter && !animator.ExternalTakeover && !animator.IsTurning)
-        {
-            var gesture = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride, poolTemplate);
-            if (gesture is not null)
-                // ⚠️ v0.18.53：时长**按时长分档**，不再一律 2.2 秒 ——
-                // 表情走的是 BaseOverride（基底动画，会循环），摇头那条约 1 秒摇一次，
-                // 给 2.2 秒正好摇满两遍（用户点名："摇头不要重复两遍"）。
-                animator.Play(gesture, NpcGesture.DurationFor(gesture));
-        }
+        // 伙伴会话由 SpeakSocial 自己提交。直答遇到动作冲突只保留台词，不排队补播。
+        bool submitted = session == null && !Resting && !SuppressGestureAndChatter && !animator.ExternalTakeover
+            && !animator.IsTurning && (reply == null || !QuietForSocial && animator.CanPlayMoodGesture)
+            && NpcGesture.TryPlay(animator, CurrentPersona, line, GestureChanceOverride, poolTemplate, reply);
+        if (reply != null)
+            log.Debug("[SmartNpc] 心情直答 {0:000} {1} {2}", reply.Id, CurrentPersona,
+                submitted ? animator.CurrentAction ?? "已提交动作" : reply.Actions is [] ? "仅台词" : "未提交动作");
         return true;
     }
+
+    // 气泡可比口型持续更久。只检查本槽，且在待机计时器抽选前调用。
+    internal bool CanStartIdleGesture(nint address)
+        => !IsSpeaking && !Resting && !NpcBalloon.Active(address) && !animator.InConversation
+            && !animator.IsBusy && animator.AvailableActions.Count > 0;
 
     /// <summary>
     /// 立刻结束"说话中"状态（v0.17.8）。
@@ -343,10 +340,8 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         // ⚠️ 话题冷却必须最先走：下面有好几个提前 return（不自言自语 / 移动中不说话）。
         TickTopicCooldowns(delta);
 
-        // v0.18.51：全局说话冷却 + 动作间隔计时 —— 同样必须放在所有提前 return 之前。
+        // 每个角色独立计时。全队说话动作间隔由控制器统一推进。
         _elapsed += delta;
-
-        NpcGesture.Tick(delta);
 
         if (_farCooldown > 0f)
             _farCooldown -= delta;
@@ -516,9 +511,11 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
     public bool OnTouch(NpcLines.Touch touch, float cooldown = 20f)
     {
         var pool = NpcLines.TouchLines(CurrentPersona, touch);
-        return touch == NpcLines.Touch.被选中
+        var spoke = touch == NpcLines.Touch.被选中
             ? TryRespond("touch" + (int)touch, pool, ref _lastSelection, TimeSpan.FromSeconds(5))
             : SpeakTopic("touch" + (int)touch, pool, cooldown);
+        if (spoke && touch == NpcLines.Touch.被选中) NotifyMoodInteraction();
+        return spoke;
     }
 
     /// <summary>
@@ -574,6 +571,9 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         if (kind == NpcLines.React.称赞) pool = PraiseReplies(pool, emote: true);
         if (!TryRespond("emote" + (int)kind, pool, ref _lastEmote, TimeSpan.FromSeconds(2), emoteName))
             return false;
+        NotifyMoodInteraction(kind == NpcLines.React.称赞 ? NpcMoodState.MoodEvent.被夸赞
+            : emoteName is "抚摸" or "摸头" ? NpcMoodState.MoodEvent.被摸头
+            : NpcMoodState.MoodEvent.有效陪伴);
         Praised = kind == NpcLines.React.称赞;
         return true;
     }
@@ -600,8 +600,25 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
     /// 但保留一个很短的话题冷却，防止连点两次连说两句。</para>
     /// </summary>
     public bool OnAsk(NpcLines.Ask topic, float cooldown = 3f)
+        => AskCore(topic, true, cooldown);
+
+    // 右键命令可能在两帧之间到达，重新检查同一角色当前的移动与控制权。
+    internal bool AskInScene(NpcLines.Ask topic, NpcMotion? motion, bool combat)
     {
-        var pool = NpcLines.AskLines(CurrentPersona, topic, NpcEnvironment.EorzeaHour);
+        if (topic != NpcLines.Ask.问心情) return OnAsk(topic);
+
+        // 复用站定、无呼唤、无跳跃和越障等移动条件，不依赖伙伴对话开关。
+        bool allow = !combat && motion is { AvailableForSocial: true, TurningInPlace: false,
+            WaitingHere: false, Socializing: false, JustReleased: false }
+            && CanControl(motion) && (!Mood.Enabled || Mood.Active);
+        return AskCore(topic, allow, 3f);
+    }
+
+    private bool AskCore(NpcLines.Ask topic, bool allowGesture, float cooldown)
+    {
+        var hour = NpcEnvironment.EorzeaHour;
+        var moodReply = topic == NpcLines.Ask.问心情 && Mood.Active && Enum.IsDefined(CurrentPersona);
+        var pool = moodReply ? NpcMoodReplies.Pool(CurrentPersona, Mood) : NpcLines.AskLines(CurrentPersona, topic, hour);
         if (topic == NpcLines.Ask.被夸奖) pool = PraiseReplies(pool, emote: false);
         if (pool is null || pool.Length == 0)
             return false;
@@ -614,16 +631,26 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         var suppress = SuppressGestureAndChatter;
         try
         {
-            if (topic == NpcLines.Ask.歇息) SuppressGestureAndChatter = true;
+            if (topic == NpcLines.Ask.歇息 || !allowGesture)
+                SuppressGestureAndChatter = true;
             if (!SpeakPool(key, pool, force: true, weatherName: NpcEnvironment.WeatherNoun,
-                hour: NpcEnvironment.EorzeaHour)) return false;
+                hour: hour)) return false;
         }
         finally { SuppressGestureAndChatter = suppress; }
 
         if (topic == NpcLines.Ask.歇息) Resting = true;
         if (topic == NpcLines.Ask.告别) _farewellLeft = MathF.Max(2.2f, HasSocialBalloon ? SocialSeconds : 0f) + .4f;
+        NotifyMoodInteraction(topic switch
+        {
+            NpcLines.Ask.被夸奖 => NpcMoodState.MoodEvent.被夸赞,
+            NpcLines.Ask.被摸头 => NpcMoodState.MoodEvent.被摸头,
+            _ => NpcMoodState.MoodEvent.有效陪伴,
+        });
         Praised = topic == NpcLines.Ask.被夸奖;
-        InteractionTopic = NpcDirectLines.Topic(topic);
+        // 短期情绪按实际直答编号接话，任何档位都不能退回旧的乐观剧本。
+        // 男性单人稿在时钟未知时没有报出点数，不能再接「报个时间」的剧本。
+        InteractionTopic = moodReply && InteractionMoodId == 0 || topic == NpcLines.Ask.问时间 && hour < 0 && CurrentPersona.IsMale()
+            ? null : NpcDirectLines.Topic(topic);
         _topicCooldowns[key] = cooldown;
         return true;
     }
@@ -643,6 +670,7 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
         EndRest();
         _farewellLeft = 0;
         InteractionTopic = null;
+        InteractionMoodId = 0;
         Praised = PlayerSpoke = false;
     }
 
@@ -739,20 +767,13 @@ public sealed unsafe partial class NpcBrain(IPluginLog log, NpcAnimator animator
     {
         var topic = (CurrentPersona, key);
         _recentLines.TryGetValue(topic, out var recent);
-        string? chosen = null;
-        int best = int.MaxValue, count = 0;
-        foreach (var template in pool)
-        {
-            if (string.IsNullOrWhiteSpace(template)) continue;
-            int age = recent?.IndexOf(template) ?? -1;
-            if (age > best) continue;
-            if (age < best) { best = age; count = 0; }
-            // 在同等优先级的候选中等概率选取，不生成临时数组。
-            if (Random.Shared.Next(++count) == 0) chosen = template;
-        }
+        var chosen = NpcMoodLineScoring.Choose(pool, recent, key, Mood.Active ? Mood.Current : null, LineRandom);
         if (chosen == null) return false;
         var line = jobName == null ? chosen : NpcJobLines.Decorate(chosen, CurrentPersona, jobName);
-        if (!TrySpeakLine(line, force, weatherName, hour, actionName, poolTemplate: chosen)) return false;
+        var reply = key == NpcMoodReplies.Key && Mood.Active && Enum.IsDefined(CurrentPersona)
+            ? NpcMoodReplies.Find(CurrentPersona, Mood, chosen) : null;
+        if (reply != null) line = NpcMoodReplies.Context(Mood) + line;
+        if (!TrySpeakLine(line, force, weatherName, hour, actionName, poolTemplate: chosen, reply: reply)) return false;
         if (AvoidRepeatedLines)
         {
             recent ??= _recentLines[topic] = new(HistoryLimit);

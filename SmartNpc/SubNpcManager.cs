@@ -147,6 +147,28 @@ public sealed unsafe class SubNpcManager
     internal NpcMotion? MotionOf(int slot)
         => slot >= 0 && slot < _slots.Length ? _slots[slot].Motion : null;
 
+    /// <summary>副 NPC 槽位的短期情绪状态，未召唤时也保留本次进程内的数值。</summary>
+    public NpcMoodState? MoodOf(int slot)
+        => slot >= 0 && slot < _slots.Length ? _slots[slot].Mood : null;
+
+    /// <summary>重置一个副 NPC 槽位的短期状态。</summary>
+    public void ResetMood(int slot)
+    {
+        if (slot >= 0 && slot < _slots.Length)
+            _slots[slot].Mood.Reset();
+    }
+
+    /// <summary>重置所有副 NPC 槽位的短期状态。</summary>
+    public void ResetAllMoods()
+    {
+        foreach (var slot in _slots) slot.Mood.Reset();
+    }
+
+    internal void EndMoodFrame()
+    {
+        foreach (var slot in _slots) slot.Mood.EndFrame();
+    }
+
     /// <summary>槽位角色地址（不在场 = IntPtr.Zero。副 NPC 窗口的语音试听用）。</summary>
     public nint NpcAddressOf(int slot)
         => slot >= 0 && slot < _slots.Length && _slots[slot].Npc is { IsAlive: true } h
@@ -197,7 +219,7 @@ public sealed unsafe class SubNpcManager
         rt.Appearance = new NpcAppearance(_log);
         rt.Motion     = new NpcMotion();
         rt.Animator   = new NpcAnimator(_log, _data);
-        rt.Brain      = new NpcBrain(_log, rt.Animator);
+        rt.Brain      = new NpcBrain(_log, rt.Animator, rt.Mood);
         rt.Behaviour  = new NpcBehavior(_log);
 
         rt.Motion.OnJump         = () => rt.Animator?.PlayJump();
@@ -410,6 +432,7 @@ public sealed unsafe class SubNpcManager
         {
             var rt = _slots[i];
             var s  = config.SubNpcs[i];
+            rt.Mood.Configure(config.ShortTermMoodEnabled, s.Name, s.Persona, s.GlamourerDesignId);
 
             if (rt.Npc is not { IsAlive: true })
                 continue;
@@ -543,6 +566,7 @@ public sealed unsafe class SubNpcManager
         var rt = _slots[slot];
         var s  = _config.SubNpcs[slot];
 
+        rt.Mood.Configure(_config.ShortTermMoodEnabled, s.Name, s.Persona, s.GlamourerDesignId);
         PushRuntimeSettings(slot);
 
         if (rt.Brain is not null && Enum.IsDefined(typeof(NpcBrain.Persona), s.Persona))
@@ -613,6 +637,7 @@ public sealed unsafe class SubNpcManager
         if (accept)
         {
             setting.GlamourerDesignId = id;
+            rt.Mood.Configure(_config.ShortTermMoodEnabled, setting.Name, setting.Persona, id);
             setting.GlamourerDesignName = result.Name;
         }
 
@@ -874,6 +899,8 @@ public sealed unsafe class SubNpcManager
 
         rt.Afk.Update(playerActive, delta, setting.AfkModeEnabled ?? _config.AfkModeEnabled,
             setting.AfkTimeoutSeconds ?? _config.AfkTimeoutSeconds, rt.Motion, rt.Behaviour, rt.Brain, rt.Animator, playerDist);
+        rt.Brain.UpdateMood(rt.Motion, territory, playerDist, toPlayer.Y, delta, rt.Afk.Active,
+            rt.SettleTimer > 0 || rt.Appearance?.Rebuilding == true || currentHp == 0);
         if (rt.Afk.Active || rt.Motion.Calling) mirrorJump = null;
 
         rt.Behaviour.TrackPlayerStillness(playerPos, delta);
@@ -905,7 +932,7 @@ public sealed unsafe class SubNpcManager
 
         // 与主 NPC 同源。玩家移动时，按槽位开关抑制副 NPC 新的闲聊和肢体动作，
         // 避免主 NPC 已经安静跟随，副 NPC 却还在边走边说或边走边比划。
-        rt.Brain.SuppressGestureAndChatter = rt.Afk.Active || rt.Motion.Calling ||
+        rt.Brain.SuppressGestureAndChatter = rt.Afk.Active || rt.Motion.Calling || rt.Motion.WaitingHere ||
             (setting.BlockGesturesWhileMoving ?? _config.BlockGesturesWhileMoving)
             && _playerGait.RawSpeed > 0.25f;
 
@@ -967,9 +994,14 @@ public sealed unsafe class SubNpcManager
             ? (!rt.Motion.IsMoving && !playerMoving)
             : !playerMoving;
 
-        if (gestureGate && !rt.Motion.Calling && !rt.Motion.Socializing && !rt.Motion.IsJumping && !rt.Motion.ObstaclePending && (setting.IdleActions ?? _config.IdleActions) && !rt.Motion.ExternallyMoved && !rt.Animator.IsTurning && rt.Behaviour.WantsIdleGesture(delta))
+        if (gestureGate && !rt.Motion.Calling && !rt.Motion.Socializing && !rt.Motion.IsJumping && !rt.Motion.ObstaclePending && (setting.IdleActions ?? _config.IdleActions) && !rt.Motion.ExternallyMoved && !rt.Animator.IsTurning
+            && (!rt.Mood.Enabled || rt.Mood.Active && !rt.Motion.IsMoving && !rt.Behaviour.PlayerInCombat
+                && rt.Animator.CanPlayMoodGesture && rt.Brain.CanControl(rt.Motion))
+            && rt.Brain.CanStartIdleGesture(handle.Address)
+            && rt.Behaviour.WantsIdleGesture(delta))
         {
-            rt.Animator.PlayIdleGesture((int)rt.Brain.CurrentPersona);
+            rt.Animator.PlayIdleGesture((int)rt.Brain.CurrentPersona,
+                rt.Brain.IdleTendency);
             if (blockWhileMoving)
                 rt.Motion.Paused = true;
         }
@@ -1534,6 +1566,8 @@ public sealed unsafe class SubNpcManager
         public NpcMotion? Motion;
         public NpcAnimator? Animator;
         public NpcBrain? Brain;
+        // Brain 会随对象重建，但短期情绪状态跨软重召唤保留。
+        public readonly NpcMoodState Mood = new();
         public NpcBehavior? Behaviour;
         public readonly NpcAfkRest Afk = new();
         public NpcFactory.SpawnDrawState? SpawnDraw;

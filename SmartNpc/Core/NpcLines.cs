@@ -1091,7 +1091,7 @@ public static partial class NpcLines
     {
         // 右键招呼与召唤初见分开。未知艾时时保留原有不报时的回应。
         if ((topic != Ask.问时间 || hour >= 0) && NpcDirectLines.Ask(persona, topic) is { } direct)
-            return direct;
+            return MaleQuestions.GetValueOrDefault((persona, topic), direct);
 
         if (!AskPools.TryGetValue(persona, out var by) || !by.TryGetValue(topic, out var lines))
             return null;
@@ -1099,7 +1099,7 @@ public static partial class NpcLines
         if (topic == Ask.问时间 && hour < 0)
         {
             var safe = lines.Where(l => !l.Contains(HourToken, StringComparison.Ordinal)).ToArray();
-            return safe.Length > 0 ? safe : lines;
+            return safe.Length > 0 ? safe : UnknownHour;
         }
 
         return lines;

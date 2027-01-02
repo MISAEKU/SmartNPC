@@ -9,7 +9,7 @@ namespace SmartNpc;
 public sealed class Configuration : IPluginConfiguration
 {
     /// <summary>配置结构版本。以后加字段时递增，用于迁移。</summary>
-    public int Version { get; set; } = 7;
+    public int Version { get; set; } = 9;
     // 独立开关，旧配置升级后仍按原单人行为运行。
     public bool SocialEnabled { get; set; }
     public bool JoinSocial { get; set; } = true;
@@ -22,6 +22,8 @@ public sealed class Configuration : IPluginConfiguration
     public bool SocialNight { get; set; } = true;
     public bool SocialRest { get; set; } = true;
     public bool SocialInteractions { get; set; } = true;
+    // 每次短期情绪直答只抽一次，整段伙伴回应和回声共用结果。
+    public int MoodInteractionChancePercent { get; set; } = 40;
     public bool SocialPraise { get; set; } = true;
     public bool SocialGestures { get; set; } = true;
     public int SocialMinSeconds { get; set; } = 120;
@@ -471,6 +473,8 @@ public sealed class Configuration : IPluginConfiguration
 
     /// <summary>是否让她自言自语。</summary>
     public bool AutoChatter { get; set; } = true;
+    /// <summary>短期情绪与语气状态总开关。状态只在运行内存中存在。</summary>
+    public bool ShortTermMoodEnabled { get; set; } = true;
 
     /// <summary>两句自言自语之间的最短间隔（秒）。</summary>
     public int MinIdleSeconds { get; set; } = 18;
@@ -659,7 +663,8 @@ public sealed class Configuration : IPluginConfiguration
         // 旧版本默认避让玩家。升级只切换一次，之后保留用户分别设置的开关。
         var migrateYield = Version < 7;
         if (migrateYield) AvoidPlayer = false;
-        Version = Math.Max(Version, 7);
+        Version = Math.Max(Version, 9);
+        MoodInteractionChancePercent = Math.Clamp(MoodInteractionChancePercent, 0, 100);
         SocialMinSeconds = Math.Clamp(SocialMinSeconds, 30, 1800);
         SocialMaxSeconds = Math.Clamp(SocialMaxSeconds, SocialMinSeconds, 1800);
         SubNpcs ??= new();

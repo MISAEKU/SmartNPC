@@ -16,6 +16,22 @@ public static partial class NpcLines
     internal static string[] GesturesFor(P persona, string template)
         => MaleActions.TryGetValue((persona, template), out var actions) ? actions : [];
 
+    // 同一问题的右键直答和单人稿各保留一份。只在初始化时合并，保留原始模板以便查动作。
+    private static readonly Dictionary<(P, Ask), string[]> MaleQuestions = new();
+
+    private static void AddMaleQuestions(P persona)
+    {
+        foreach (var (topic, lines) in AskPools[persona])
+        {
+            if (NpcDirectLines.Ask(persona, topic) is not { } direct) continue;
+            var extra = topic == Ask.问时间 ? lines.Where(l => l.Contains(HourToken, StringComparison.Ordinal)) : lines;
+            MaleQuestions.Add((persona, topic), direct.Union(extra, StringComparer.Ordinal).ToArray());
+        }
+    }
+
+    // 原稿唯一不含小时的冷峻答复已删。读不到游戏时间时不猜测数值。
+    private static readonly string[] UnknownHour = ["没看钟。现在说不准。"];
+
     // 原稿没有列出这八个细分触发。单独补齐，保留表内的「通用」三句。
     private static void AddMaleReactions(P p, Dictionary<React, string[]> pool)
     {

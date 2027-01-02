@@ -7,6 +7,8 @@ public sealed unsafe partial class NpcBrain
     internal bool QuietForSocial { get; set; }
     internal bool PlayerSpoke { get; set; }
     internal SocialTopic? InteractionTopic { get; set; }
+    // 与本次强制直答一起消费。前缀、后续情绪变化和防重复历史均不改变剧本。
+    internal int InteractionMoodId { get; set; }
     internal bool Praised { get; set; }
     internal bool SocialPraiseEnabled { get; set; }
 
@@ -25,13 +27,13 @@ public sealed unsafe partial class NpcBrain
     private long? _socialAction;
     internal bool OwnsSocialAction => _socialAction.HasValue && _socialAction == animator.ActionRevision;
 
-    internal bool SpeakSocial(string line, object session, bool gesture)
+    internal bool SpeakSocial(string line, object session, bool gesture, bool preview)
     {
         if (!HasSocialBalloon || !TrySpeakLine(line, false, null, -1, null, session)) return false;
+        if (!preview) NotifyMoodInteraction();
         if (gesture && !Resting && animator is { Frozen: false, ExternalTakeover: false, IsBusy: false, IsTurning: false })
         {
-            var action = NpcGesture.Decide(CurrentPersona, line, GestureChanceOverride);
-            if (action != null && animator.Play(action, NpcGesture.DurationFor(action)))
+            if (NpcGesture.TryPlay(animator, CurrentPersona, line, GestureChanceOverride))
                 _socialAction = animator.ActionRevision;
         }
         return true;

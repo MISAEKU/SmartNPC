@@ -62,9 +62,16 @@ internal static class NpcUi
         ImGui.PopStyleColor(Palette.Length);
     }
 
-    // 导航始终只占一行。字体放大或窗口变窄时整行切成下拉，避免单个标签被截断。
-    internal static bool FitsNavigation(float width, int count, float item, float gap)
-        => width >= count * item + (count - 1) * gap;
+    // 各标题先保留自身所需的宽度，再平分余量。整行放不下时才切换到下拉框。
+    internal static bool TrySizeNavigation(Span<float> cells, float width, float gap)
+    {
+        var remaining = width - (cells.Length - 1) * gap;
+        foreach (var cell in cells) remaining -= cell;
+        if (remaining < 0) return false;
+        var extra = MathF.Floor(remaining / cells.Length);
+        for (var i = 0; i < cells.Length; ++i) cells[i] += extra;
+        return true;
+    }
 
     internal static int Navigation(string id, string[] labels, int selected, bool secondary = false)
     {
@@ -72,13 +79,13 @@ internal static class NpcUi
         var em = ImGui.GetFontSize();
         var width = ImGui.GetContentRegionAvail().X;
         var gap = style.ItemSpacing.X;
-        float minimum = 0;
-        foreach (var label in labels) minimum = MathF.Max(minimum, ImGui.CalcTextSize(label).X);
-        minimum += 2 * style.FramePadding.X;
+        Span<float> cells = stackalloc float[labels.Length];
+        for (var i = 0; i < labels.Length; ++i)
+            cells[i] = MathF.Ceiling(ImGui.CalcTextSize(labels[i]).X + 2 * style.FramePadding.X);
         ImGui.PushID(id);
         try
         {
-            if (!FitsNavigation(width, labels.Length, minimum, gap))
+            if (!TrySizeNavigation(cells, width, gap))
             {
                 ImGui.SetNextItemWidth(-1f);
                 if (ImGui.BeginCombo("##choose", labels[selected]))
@@ -94,7 +101,6 @@ internal static class NpcUi
                 return selected;
             }
 
-            var cell = MathF.Floor((width - gap * (labels.Length - 1)) / labels.Length);
             for (var i = 0; i < labels.Length; ++i)
             {
                 if (i != 0) ImGui.SameLine();
@@ -105,7 +111,7 @@ internal static class NpcUi
                 ImGui.PushStyleColor(ImGuiCol.Text, active ? color : Muted);
                 try
                 {
-                    if (ImGui.Button(labels[i], new Vector2(cell, secondary ? 1.60f * em : 1.85f * em))) selected = i;
+                    if (ImGui.Button(labels[i], new Vector2(cells[i], secondary ? 1.60f * em : 1.85f * em))) selected = i;
                     var min = ImGui.GetItemRectMin();
                     var max = ImGui.GetItemRectMax();
                     var draw = ImGui.GetWindowDrawList();
@@ -181,6 +187,7 @@ internal static class NpcUi
             finally { ImGui.EndCombo(); }
         }
 
+        ParameterHelp.Choice(nameof(Configuration.GlamourerDesignId), preview);
         if (ImGui.SmallButton("刷新设计列表"))
             controller.RefreshDesigns();
 
@@ -347,7 +354,7 @@ internal static class NpcUi
 
     internal static void Hint(string text)
     {
-        if (ImGui.IsItemHovered()) ImGui.SetTooltip(text);
+        if (ImGui.IsItemHovered()) ParameterHelp.Detail(text);
     }
 
     /// <returns>点击的性格编号。选中项仍可再次点击，保留主 NPC 的开场白行为。</returns>
@@ -388,6 +395,7 @@ internal static class NpcUi
             {
                 if (ImGui.Button(NpcPersonas.Names[i], size))
                     picked = i;
+                if (ParameterHelp.Hovered) ParameterHelp.Choice(nameof(Configuration.Persona), NpcPersonas.Label(current));
                 if (selected)
                 {
                     var min = ImGui.GetItemRectMin();

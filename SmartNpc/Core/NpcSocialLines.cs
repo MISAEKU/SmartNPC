@@ -17,7 +17,7 @@ internal static partial class NpcSocialLines
     };
     internal static readonly string[][] Titles;
 
-    private sealed record Story(int Number, string Title, string Synopsis, string[] Opening, string[] Reply,
+    private sealed record Story(int Number, string Title, string Synopsis, string?[] Opening, string?[] Reply,
         string[][]? Ending = null);
 
     static NpcSocialLines()
@@ -37,11 +37,13 @@ internal static partial class NpcSocialLines
         internal string? Line(int index) => index switch { 0 => Opening, 1 => Reply, 2 => Ending, _ => null };
     }
 
-    internal static Script Select(SocialTopic topic, int story, NpcBrain.Persona first, NpcBrain.Persona second)
+    // 监制稿中的空格保留性格下标。某一方没有台词就跳过整段，不能串用别人的话。
+    internal static Script? Select(SocialTopic topic, int story, NpcBrain.Persona first, NpcBrain.Persona second)
     {
         var s = Stories[(int)topic][story];
         // 第三句按甲的行、乙的列取。即使性格相同，也用表内的对角线。
         int a = (int)first, b = (int)second;
-        return new(s.Opening[a], s.Reply[b], s.Ending?[a][b]);
+        if (s.Opening[a] is not { } opening || s.Reply[b] is not { } reply) return null;
+        return new(opening, reply, s.Ending?[a][b]);
     }
 }

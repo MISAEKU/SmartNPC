@@ -26,6 +26,13 @@ internal sealed class NpcAfkRest
     internal void Update(bool activity, float delta, bool enabled, float timeout,
         NpcMotion motion, NpcBehavior behaviour, NpcBrain brain, NpcAnimator animator, float playerDistance)
     {
+        // 原地等待不受活动或距离影响。避免自动挂机坐姿吞掉返回时的应答。
+        if (motion.WaitingHere)
+        {
+            Reset(behaviour);
+            return;
+        }
+
         // 主动歇息由玩家与本槽的水平距离决定，不消费挂机计时或玩家活动。
         if (brain.Resting)
         {

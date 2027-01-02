@@ -382,6 +382,17 @@ public sealed unsafe class NpcBehavior(IPluginLog log)
     public MoveGoal Goal(Vector3 selfPosition, Vector3 playerPosition, float playerRotation, float playerDistance,
         NpcMotion? navigation = null)
     {
+        if (navigation is { WaitingHere: true })
+        {
+            // 舍弃等待前的游荡和队形轨迹。回来时按玩家当前位置重新起步。
+            _trail.Reset();
+            _followGait.Reset();
+            _sinceRoam = -1f;
+            _idleFor = 0f;
+            _restingAway = _secondarySettled = false;
+            CurrentTarget = selfPosition;
+            return new MoveGoal(selfPosition, Gait.站立, selfPosition.Y);
+        }
         var forward = new Vector3(MathF.Sin(playerRotation), 0f, MathF.Cos(playerRotation));
         var right   = new Vector3(forward.Z, 0f, -forward.X);
 

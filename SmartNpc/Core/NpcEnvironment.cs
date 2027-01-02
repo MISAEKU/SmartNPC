@@ -46,6 +46,8 @@ internal static unsafe class NpcEnvironment
 
     // 单人台词可沿用上次读数。双人开场只接受本区连续两次有效的天气。
     internal static uint SocialWeatherId { get; private set; }
+    internal static bool? MoodDusk { get; private set; }
+    internal static bool? MoodNight { get; private set; }
     private static uint _weatherZone;
     internal static int SocialHour { get; private set; } = -1;
 
@@ -119,6 +121,7 @@ internal static unsafe class NpcEnvironment
         _primed      = true;
         SocialWeatherId = 0;
         SocialHour = -1;
+        MoodNight = MoodDusk = null;
 
         try
         {
@@ -157,6 +160,17 @@ internal static unsafe class NpcEnvironment
             Weather = ClassifyWeather(RawWeatherId, RawWeatherName);
             var hour = ResolveHour();
             Phase = ClassifyHour(hour);
+            // 情绪只认本次有效的艾欧泽亚时刻。台词时段覆盖值不制造黄昏事件。
+            if (fw != null && RawEorzeaSec > 0)
+            {
+                var divisor = UseRealTime || HourOverride >= 0 ? PickDivisor(RawEorzeaSec) : _unitDivisor;
+                if (divisor > 0)
+                {
+                    int et = (int)(RawEorzeaSec / divisor % 24);
+                    MoodDusk = PhaseAt(et) == NpcLines.DayPhase.黄昏;
+                    MoodNight = et is >= 19 or < 5;
+                }
+            }
             // 时段社交只认本次读数，手动钉住小时或切换来源不应触发新的一天。
             if (HourOverride < 0 && (UseRealTime || fw != null && RawEorzeaSec > 0 && _unitDivisor > 0))
                 SocialHour = hour;
@@ -181,6 +195,8 @@ internal static unsafe class NpcEnvironment
         EorzeaHour   = -1;
         EorzeaMinute = -1;
         _primed      = false;
+        MoodNight = MoodDusk = null;
+        SocialWeatherId = 0;
     }
 
     // ── 单位：⭐ v0.18.52 彻底推翻了 v0.18.50 的假设 ────────────────
@@ -287,7 +303,10 @@ internal static unsafe class NpcEnvironment
 
         EorzeaHour = hour;
 
-        return hour switch
+        return PhaseAt(hour);
+    }
+
+    private static NpcLines.DayPhase PhaseAt(int hour) => hour switch
         {
             >= 5 and <= 7  => NpcLines.DayPhase.清晨,
             >= 8 and < 17  => NpcLines.DayPhase.白天,
@@ -295,7 +314,6 @@ internal static unsafe class NpcEnvironment
             >= 19 and <= 23 => NpcLines.DayPhase.夜晚,
             _ => NpcLines.DayPhase.深夜,        // 0~4
         };
-    }
 
     /// <summary>
     /// 天气行号 → 晴 / 雨 / 雪 / 其他。

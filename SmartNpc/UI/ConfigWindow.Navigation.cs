@@ -13,8 +13,8 @@ internal enum ActorSection
 
 public sealed unsafe partial class ConfigWindow
 {
-    private enum Page { Team, Character, Social, General }
-    private static readonly string[] Pages = ["队伍总览", "角色设置", "伙伴社交", "全局设置"];
+    private enum Page { Team, Character, Social, Mood, General }
+    private static readonly string[] Pages = ["队伍总览", "角色设置", "伙伴社交", MoodTitle, "全局设置"];
     private readonly record struct Section(ActorSection Id, string Title, bool Expanded = true);
     private static readonly (string Title, Section[] Sections)[] Categories =
     [
@@ -35,7 +35,7 @@ public sealed unsafe partial class ConfigWindow
 
     private bool Present(int i) => i == 0 ? _controller.HasNpc : _controller.SubNpcs?.IsAlive(i - 1) == true;
 
-    // 总览和下拉框共用同一选择，不改分类或角色配置。
+    // 只有点击总览卡片的「设置」才跳页。下拉框在角色页、情绪页和搜索中共用当前槽位。
     private void SelectCharacter(int slot)
     {
         _slot = slot;
@@ -70,7 +70,7 @@ public sealed unsafe partial class ConfigWindow
             for (var i = 0; i < SlotNames.Length; ++i)
             {
                 var selected = i == current;
-                if (ImGui.Selectable(SlotLabel(i, menuItem: true), selected)) SelectCharacter(i);
+                if (ImGui.Selectable(SlotLabel(i, menuItem: true), selected)) _slot = i;
                 if (selected) ImGui.SetItemDefaultFocus();
             }
         }
@@ -79,17 +79,24 @@ public sealed unsafe partial class ConfigWindow
 
     public override void Draw()
     {
-        _page = (Page)Navigation("pages", Pages, (int)_page);
-        ImGui.Separator();
-        if (_page == Page.Character)
+        ParameterHelp.BeginFrame();
+        _editLabel = null;
+        _undo.Begin(_config, ProfileId, _controller.SettingsRevision, ImGui.GetFrameCount());
+        var searching = DrawSearchBar();
+        if (!searching)
         {
-            DrawSlotPicker();
-            ImGui.Spacing();
-            SubLabel("设置分类");
-            _category = Navigation("category", CategoryNames, _category, secondary: true);
+            _page = (Page)Navigation("pages", Pages, (int)_page);
             ImGui.Separator();
+            if (_page is Page.Character or Page.Mood) DrawSlotPicker();
+            if (_page == Page.Character)
+            {
+                ImGui.Spacing();
+                SubLabel("设置分类");
+                _category = Navigation("category", CategoryNames, _category, secondary: true);
+                ImGui.Separator();
+            }
+            else if (_page == Page.Social) DrawSocialHeader();
         }
-        else if (_page == Page.Social) DrawSocialHeader();
 
         if (_controller.SaveError is { } error)
         {
@@ -99,10 +106,11 @@ public sealed unsafe partial class ConfigWindow
         }
 
         // 只固定导航与页脚。窄窗、高缩放或长名字时，所有操作均能通过滚动到达。
-        var id = _page switch
+        var id = searching ? $"##search{_slot}-{CurrentMatch?.Page}-{CurrentMatch?.Section}" : _page switch
         {
             Page.Character => $"##actor{_slot}-{_category}",
             Page.Social => $"##social{_socialPage}",
+            Page.Mood => $"##mood{_slot}",
             _ => $"##page{(int)_page}",
         };
         var height = MathF.Max(ImGui.GetFrameHeight(), ImGui.GetContentRegionAvail().Y - ImGui.GetFrameHeightWithSpacing());
@@ -117,11 +125,13 @@ public sealed unsafe partial class ConfigWindow
                 ImGui.PushItemWidth(MathF.Max(4 * ImGui.GetFontSize(), MathF.Min(room * .55f, room - labelSpace)));
                 try
                 {
-                    switch (_page)
+                    if (searching) DrawSearchResult();
+                    else switch (_page)
                     {
                         case Page.Team: DrawTeam(); break;
                         case Page.Character: DrawCharacter(); break;
-                        case Page.Social: DrawSocial(); break;
+                        case Page.Social: DrawSocial(_socialPage); break;
+                        case Page.Mood: DrawMoodSettings(); break;
                         case Page.General: DrawGeneral(); break;
                     }
                     ImGui.Spacing();
@@ -130,8 +140,12 @@ public sealed unsafe partial class ConfigWindow
             }
         }
         finally { ImGui.EndChild(); }
-        DrawFooter();
+        ParameterHelp.Draw();
         ApplyLiveSettings();
+        // 先计入联动钳位，再显示本次操作。页脚的撤销本身不入栈。
+        _undo.End(_config, _controller.SettingsRevision, ImGuiP.GetActiveID(), _editLabel,
+            EditArea(searching));
+        DrawFooter();
     }
 
     private void DrawTeam()
@@ -172,6 +186,7 @@ public sealed unsafe partial class ConfigWindow
         if (action == CardAction.Edit)
         {
             SelectCharacter(i);
+            _searchText = "";
         }
         else if (action == CardAction.Toggle)
         {
@@ -270,16 +285,22 @@ public sealed unsafe partial class ConfigWindow
         Note("将 SmartNpc.defaults.json 与 SmartNpc.dll 放在同一目录，新用户首次加载时自动使用。已有存档保持原设置。");
     }
 
-    private void DrawGeneral()
+    private bool DrawDisplayOption()
     {
         SubLabel("界面显示");
         var showAdvanced = _config.ShowAdvancedSettings;
-        if (ImGui.Checkbox("显示高级参数设置##showAdvanced", ref showAdvanced))
+        if (Fields.Checkbox(nameof(Configuration.ShowAdvancedSettings), "显示高级参数设置##showAdvanced", ref showAdvanced))
             _config.ShowAdvancedSettings = Edited(showAdvanced);
         Hint("打开后显示高级参数与诊断入口。关闭时保留基础开关和常用设置，避免误改细节参数。");
         if (!showAdvanced)
             Note("高级参数已隐藏。需要调整移动、动画、语音或诊断细节时，勾选上方选项。");
 
+        return showAdvanced;
+    }
+
+    private void DrawGeneral()
+    {
+        var showAdvanced = DrawDisplayOption();
         if (Header("启动与召唤", true)) DrawStartup();
         if (Header("全队目标交互", true)) DrawTargetOptions();
         if (Header("天气与时段", true)) DrawTimeSource();

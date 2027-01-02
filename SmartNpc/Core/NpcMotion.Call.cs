@@ -27,7 +27,7 @@ public sealed unsafe partial class NpcMotion
 
     internal void RequestCall()
     {
-        if (!ExternallyMoved && !Actor.Selected && !Actor.Anchored)
+        if (!WaitingHere && !ExternallyMoved && !Actor.Selected && !Actor.Anchored)
             _call = new CallOrder();
     }
 

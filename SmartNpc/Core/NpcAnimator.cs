@@ -813,6 +813,7 @@ public sealed unsafe class NpcAnimator
         _autoWalkTimeline = WalkTimeline;
         _autoRunTimeline  = RunTimeline;
         BuildPersonaPools();
+        BuildMoodPools();
     }
 
     // ── 说话时的嘴巴开合（v0.18.53，底层，不是表情动作）──────────────
@@ -1023,6 +1024,33 @@ public sealed unsafe class NpcAnimator
 
         return null;
     }
+
+    // 心情直答只接受本槽过滤后动作表里的完整名称。重名但时间轴不同无法确定语义，
+    // 跳到下一候选。相同时间轴的重复行不影响结果。这里不走手动指令的别名/行号解析。
+    internal ActionEntry? ResolveMoodReply(string[] candidates)
+    {
+        foreach (var name in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(name) || IsBanned(name)) continue;
+            ushort timeline = 0;
+            foreach (var entry in _actions)
+            {
+                if (entry.Name != name || entry.Timeline == 0) continue;
+                if (timeline != 0 && timeline != entry.Timeline)
+                {
+                    timeline = 0;
+                    break;
+                }
+                timeline = entry.Timeline;
+            }
+            if (timeline != 0) return new ActionEntry(name, timeline);
+        }
+        return null;
+    }
+
+    internal bool PlayMoodReply(ActionEntry action)
+        => CanPlayMoodGesture && action.Timeline != 0
+            && PlayByTimeline(action.Timeline, action.Name, NpcGesture.DurationFor(action.Name));
 
     /// <summary>播放一个动作（表里的真实名字、英文别名、或直接给时间轴行号）。</summary>
     public bool Play(string nameOrAlias, float duration = 3.0f)
@@ -1302,6 +1330,10 @@ public sealed unsafe class NpcAnimator
 
     /// <summary>按人格挑一个小动作（自言自语时的肢体语言）。不同人格用不同的动作池，手感完全不同。</summary>
     public void PlayIdleGesture(int persona = -1)
+        => PlayIdleGesture(persona, NpcMoodState.Tendency.平静);
+
+    /// <summary>按人格池和短期情绪倾向挑一个待机小动作。找不到匹配动作时回退人格池。</summary>
+    public void PlayIdleGesture(int persona, NpcMoodState.Tendency tendency)
     {
         if (ExternalTakeover) return;   // 外部接管中（v0.18.69.32）：不碰动画字段
 
@@ -1313,12 +1345,38 @@ public sealed unsafe class NpcAnimator
         if (pool.Count == 0)
             return;
 
-        var id    = pool[Random.Shared.Next(pool.Count)];
+        if (tendency != NpcMoodState.Tendency.平静 && !CanPlayMoodGesture) return;
+        var id = ChooseIdle(pool, tendency, Random.Shared);
         var entry = _actions.FirstOrDefault(a => a.Timeline == id);
         var name  = entry.Name ?? $"#{id}";
 
         // v0.18.54：待机小动作也走时长分档 —— 从池子里摇到"摇头"时同样只摇一次。
         PlayByTimeline(id, name, NpcGesture.DurationFor(name), idle: true);
+    }
+
+    internal bool CanPlayMoodGesture => CanTurnInPlace && !IsWalking && !IsTurning && !ObstaclePending
+        && !ManualSit && !InConversation && !ExternalMotion;
+
+    private readonly Dictionary<NpcMoodState.Tendency, ushort[]> _moodPools = new();
+
+    // 仅在客户端动作表加载后建池。沿用剔除禁用动作后的本地化条目，不存固定时间轴。
+    private void BuildMoodPools()
+    {
+        void Add(NpcMoodState.Tendency mood, params string[] names)
+            => _moodPools[mood] = _actions.Where(a => names.Contains(a.Name) && a.Timeline != 0)
+                .Select(a => a.Timeline).Distinct().ToArray();
+        Add(NpcMoodState.Tendency.开心, "高兴", "表情：微笑", "轻笑", "点头", "挥手");
+        Add(NpcMoodState.Tendency.兴奋, "雀跃", "拍手", "加油", "激励", "干劲十足");
+        Add(NpcMoodState.Tendency.困倦, "打盹", "伸展", "打哈欠");
+        Add(NpcMoodState.Tendency.低落, "叹气", "表情：担心", "思考", "张望");
+    }
+
+    private ushort ChooseIdle(List<ushort> persona, NpcMoodState.Tendency tendency, Random random)
+    {
+        // 倾向只改变一部分抽选，保留原来的人格差异及动作时长规则。
+        if (_moodPools.TryGetValue(tendency, out var preferred) && preferred.Length > 0 && random.Next(2) == 0)
+            return preferred[random.Next(preferred.Length)];
+        return persona[random.Next(persona.Count)];
     }
 
     private float   _verifyIn;

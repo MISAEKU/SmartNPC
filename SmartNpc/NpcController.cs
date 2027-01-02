@@ -109,6 +109,8 @@ public sealed unsafe class NpcController : IDisposable
     private NpcMotion? _motion;
     private NpcAnimator? _animator;
     private NpcBrain? _brain;
+    // 短期情绪状态独立于 Brain 生命周期，软重召唤和换区重建 Brain 时继续保留。
+    private readonly NpcMoodState _mood = new();
     private NpcBehavior? _behaviour;
     private float _slappyProbeTimer;
     private NpcSlappyCompatibility _slappyCompatibility = NpcSlappyCompatibility.Missing("尚未召唤");
@@ -266,10 +268,33 @@ public sealed unsafe class NpcController : IDisposable
     /// <summary>副 NPC 管理器要落存档时借道这里（SaveConfig 是私有的，包一层）。</summary>
     internal void SaveNow() => SaveConfig();
 
+    internal void ApplyUndo(Configuration config, bool mainDesignChanged)
+    {
+        QueueSave();
+        if (!config.SocialEnabled && Social.Busy) Social.Stop();
+        ApplySettings(config);
+        if (!mainDesignChanged) return;
+        if (config.GlamourerDesignId == Guid.Empty) ApplyAppearanceFromPlayer();
+        ApplyConfiguredDesign();
+    }
+
     /// <summary>副 NPC 管理器在服务未注入时用的空日志（NullLog 是私有的，包一层）。</summary>
     internal static IPluginLog NullLogForSub() => NullLog.Instance;
 
     public bool HasNpc => _npc is { IsAlive: true };
+
+    /// <summary>主 NPC 的短期情绪状态。即使暂时送走也保留本次进程内的状态。</summary>
+    public NpcMoodState Mood => _mood;
+
+    /// <summary>把主 NPC 的短期状态恢复到四项基线。</summary>
+    public void ResetMood() => _mood.Reset();
+
+    /// <summary>把主 NPC 和所有副 NPC 的短期状态恢复到四项基线。</summary>
+    public void ResetAllMoods()
+    {
+        _mood.Reset();
+        SubNpcs?.ResetAllMoods();
+    }
 
     /// <summary>把配置的可选开关与当前战斗状态合并，作为所有目标交互出口的唯一判据。</summary>
     internal bool CombatTargetingBlocked => NpcTargetable.CombatBlocked(_config, _condition);
@@ -288,8 +313,11 @@ public sealed unsafe class NpcController : IDisposable
     private float _saveDelay;
     internal bool SavePending => _saveDelay > 0;
     internal bool SettingsChanged { get; private set; }
+    // 设置面板用此序号区分本帧的编辑和面板外的改动。自动保存本身不会产生新的撤销步骤。
+    internal long SettingsRevision { get; private set; }
     internal void QueueSave()
     {
+        SettingsRevision++;
         SettingsChanged = true;
         _saveDelay = 1.5f;
     }
@@ -301,6 +329,7 @@ public sealed unsafe class NpcController : IDisposable
 
     private void SaveConfig()
     {
+        SettingsRevision++;
         _saveDelay = 0;
         try
         {
@@ -768,6 +797,7 @@ public sealed unsafe class NpcController : IDisposable
         }
 
         _config.GlamourerDesignId = id;
+        _mood.Configure(_config.ShortTermMoodEnabled, _config.NpcName, _config.Persona, id);
         SaveConfig();
         return true;
     }
@@ -803,6 +833,7 @@ public sealed unsafe class NpcController : IDisposable
     {
         SettingsChanged = false;
         var settings = config.ForActor();
+        _mood.Configure(config.ShortTermMoodEnabled, config.NpcName, config.Persona, config.GlamourerDesignId);
         // 副槽位可以独立召唤，不能等主演员出现后才初始化共享设置。
         Core.NpcEnvironment.HourOverride = config.EorzeaHourOverride;
         Core.NpcEnvironment.DayPhaseSource = config.DayPhaseSource == 1 ? 1 : 0;
@@ -1034,7 +1065,7 @@ public sealed unsafe class NpcController : IDisposable
         _animator   = new NpcAnimator(_log, _data);
         _animator.Diag = _diag;   // v0.18.64：姿势管线关键行落盘（重召唤时 Diag 可能早已赋值）
         _lastPushedIdleRow = -1;   // 新动画层，配置姿势必须重新推一遍（v0.18.58）
-        _brain      = new NpcBrain(_log, _animator);
+            _brain      = new NpcBrain(_log, _animator, _mood);
         _behaviour  = new NpcBehavior(_log);
 
         // v0.17.8：避障卡住时的跳跃 → 动画层播跳跃时间轴。
@@ -1366,8 +1397,8 @@ public sealed unsafe class NpcController : IDisposable
         if (brain == null || brain != expected) return false;
         if (topic is NpcLines.Ask.歇息 or NpcLines.Ask.告别 &&
             (motion == null || !brain.CanControl(motion) ||
-             topic == NpcLines.Ask.歇息 && (motion.IsJumping || motion.Calling))) return false;
-        return brain.OnAsk(topic);
+             topic == NpcLines.Ask.歇息 && (motion.IsJumping || motion.Calling || motion.WaitingHere))) return false;
+        return brain.AskInScene(topic, motion, _condition?[ConditionFlag.InCombat] == true);
     }
 
     /// <summary>
@@ -1585,7 +1616,15 @@ public sealed unsafe class NpcController : IDisposable
     private void OnFrameworkUpdate(IFramework framework)
     {
         try { UpdateActors(); }
-        finally { if (_delta > 0) _slappy?.Publish(_delta); }
+        finally
+        {
+            if (_delta > 0)
+            {
+                _mood.EndFrame();
+                SubNpcs?.EndMoodFrame();
+                _slappy?.Publish(_delta);
+            }
+        }
     }
 
     private void UpdateActors()
@@ -1598,6 +1637,8 @@ public sealed unsafe class NpcController : IDisposable
         // ⚠️ 心跳必须先于任何 return —— 它要能证明"每帧回调到底有没有在跑"。
         // 没有 NPC 时也要写，否则"召唤没反应"和"插件根本没驱动"会混成一团。
         if (_delta <= 0) return;
+        // 说话动作共用一次间隔，与当前召唤了几个角色无关。
+        NpcGesture.Tick(FrameDelta);
         TickSave(FrameDelta);
         _frames++;
         var player0 = _objectTable?.LocalPlayer;
@@ -2024,7 +2065,9 @@ public sealed unsafe class NpcController : IDisposable
             var wasResting = _afk.Automatic;
             _afk.Update(playerActive, FrameDelta, _config.AfkModeEnabled, _config.AfkTimeoutSeconds,
                 _motion, _behaviour, _brain, _animator, playerDist);
-            _brain.SuppressGestureAndChatter = _afk.Active || _motion.Calling
+            _brain.UpdateMood(_motion, territory, playerDist, toPlayer.Y, FrameDelta, _afk.Active,
+                _settleTimer > 0 || _appearance?.Rebuilding == true || player.CurrentHp == 0);
+            _brain.SuppressGestureAndChatter = _afk.Active || _motion.Calling || _motion.WaitingHere
                 || _config.BlockGesturesWhileMoving && _playerGait.RawSpeed > .25f;
             if (_afk.Automatic && !wasResting) EnterAfk();
             else if (!_afk.Automatic && wasResting)
@@ -2260,9 +2303,12 @@ public sealed unsafe class NpcController : IDisposable
             && !_afk.Active && _motion?.Calling != true && _motion?.Socializing != true && gestureGate && _motion is not ({ IsJumping: true } or { ObstaclePending: true }) && (_config?.IdleActions ?? true)
             && (_motion is null || !_motion.ExternallyMoved)   // v0.18.69.32：外部接管时别插小动作
             && !_animator.IsTurning   // ⚠️ 转身途中别插小动作：它走表情通路，会把转身动作冲掉
+            && (!_mood.Enabled || _mood.Active && _motion is { IsMoving: false }
+                && !_behaviour.PlayerInCombat && _animator.CanPlayMoodGesture && _brain?.CanControl(_motion) == true)
+            && _brain?.CanStartIdleGesture(_npc.Address) == true
             && _behaviour.WantsIdleGesture(FrameDelta))
         {
-            _animator.PlayIdleGesture((int)(_brain?.CurrentPersona ?? NpcBrain.Persona.元气));
+            _animator.PlayIdleGesture((int)_brain.CurrentPersona, _brain.IdleTendency);
 
             // 动作刚开始播 → 立刻禁止移动，别让她带着这个姿态继续滑。
             if (_motion is not null && blockWhileMoving)
